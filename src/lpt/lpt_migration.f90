@@ -165,6 +165,13 @@ module lpt_migrate
      !! cache lookup, previous-element Newton, validation, element/global
      !! search, cache update.
      real(kind=dp) :: t_pe(5) = 0.0_dp
+     !> Rank-local wall times of the last device-pipeline location (G1d):
+     !! cache preparation, previous-element Newton iteration, validation
+     !! and compaction, local fallback (element search of the failed subset)
+     !! and merging, MPI coordination and finalization (weight refresh, or
+     !! the host global fallback). Host wall times of asynchronous device
+     !! work, see locate_device.
+     real(kind=dp) :: t_dev(5) = 0.0_dp
    contains
      procedure, pass(this) :: init => lpt_migrate_init
      procedure, pass(this) :: free => lpt_migrate_free
@@ -458,8 +465,14 @@ contains
               'LPT previous-element Newton sweeps (rank 0): ', last_sweeps, &
               ', max so far ', this%max_sweeps
          call neko_log%message(log_buf)
-         write(log_buf, '(A,5(1X,E10.3))') 'LPT prev-element times (s): ' // &
-              'lookup/newton/validate/search/cache', this%t_pe
+         if (dev) then
+            write(log_buf, '(A,5(1X,E10.3))') 'LPT device location ' // &
+                 'times (s, rank 0, host wall): prep/newton/' // &
+                 'validate+compact/fallback+merge/mpi+finalize', this%t_dev
+         else
+            write(log_buf, '(A,5(1X,E10.3))') 'LPT prev-element times ' // &
+                 '(s): lookup/newton/validate/search/cache', this%t_pe
+         end if
          call neko_log%message(log_buf)
       end if
       write(log_buf, '(A,I0,A,I0,A,I0,A,I0)') 'LPT migration: retained ', &
@@ -1000,7 +1013,7 @@ contains
     integer, intent(out) :: sweeps
     logical, intent(out) :: finalized
     integer :: cnt(5)
-    integer :: n, m, k, i, n_acc, n_unres, n_solves, ierr, u_glob(1)
+    integer :: n, m, k, n_acc, n_unres, n_solves, ierr, u_glob(1)
     logical :: use_cache
     real(kind=dp) :: lim_pad, lim, tol
     real(kind=xp) :: thr
@@ -1010,7 +1023,7 @@ contains
     integer, allocatable :: el_h(:)
     real(kind=rp), allocatable :: rst_h(:,:), res_h(:,:)
     logical, allocatable :: known(:)
-    real(kind=dp) :: t0, t1, t2, t3, t4, t5, t6
+    real(kind=dp) :: t0, tp, t1, t2, t3, t4, t5
     character(len=256) :: log_buf
 
     associate(dws => this%dws, x => particles%x, y => particles%y, &
@@ -1033,6 +1046,7 @@ contains
       call lpt_locate_prepare(dws%el_d, dws%rst_d, dws%attempt_d, gi%nelv, &
            lim_pad, use_cache, n, dws%counts_d)
       call profiler_end_region('LPT_cache_prep')
+      tp = MPI_Wtime()
       call profiler_start_region('LPT_prev_el_newton')
       if (use_cache .and. n .gt. 0) then
          call gi%rst_finder%find_from_guess_device(dws%rst_d, x%x_d, &
@@ -1124,15 +1138,19 @@ contains
       t3 = MPI_Wtime()
 
       ! 4. Collective decision: does any rank need the global search?
+      call profiler_start_region('LPT_mpi_decision')
       u_glob(1) = n_unres
       call MPI_Allreduce(MPI_IN_PLACE, u_glob, 1, MPI_INTEGER, MPI_SUM, &
            NEKO_COMM, ierr)
+      call profiler_end_region('LPT_mpi_decision')
       t4 = MPI_Wtime()
       t5 = t4
       if (u_glob(1) .eq. 0) then
-         call profiler_start_region('LPT_weights_refresh')
+         ! Identity maps, element indices (device copy) and interpolation
+         ! weights recomputed from the device rst
+         call profiler_start_region('LPT_finalize_local')
          call gi%set_local_locations_device(n, dws%el_d, dws%rst_d)
-         call profiler_end_region('LPT_weights_refresh')
+         call profiler_end_region('LPT_finalize_local')
          dws%valid = .true.
          dws%n = n
          finalized = .true.
@@ -1164,7 +1182,6 @@ contains
          call profiler_end_region('LPT_global_fallback')
          t5 = MPI_Wtime()
       end if
-      t6 = MPI_Wtime()
 
       pe_counts(1) = n
       pe_counts(2) = cnt(1)
@@ -1172,7 +1189,21 @@ contains
       pe_counts(4) = n_solves
       pe_counts(5) = cnt(2)
       pe_counts(6) = cnt(5)
-      this%t_pe(1:5) = [t1 - t0, t2 - t1, t3 - t2, t5 - t3, t6 - t5]
+      ! Host wall times; the device work is asynchronous, so a stage is
+      ! charged with device time only where the host waits for it:
+      ! - prep: workspace check and launch of the preparation kernel only
+      !   (the kernel completes inside the Newton stage);
+      ! - newton: preparation kernel and Newton iteration (the iteration
+      !   synchronises on its convergence check after every sweep);
+      ! - validate+compact: validation and compaction kernels, completed by
+      !   the synchronous copy of the counters;
+      ! - fallback+merge: subset staging (synchronous), element search of the
+      !   failed subset and launch of the merge (completes later);
+      ! - mpi+finalize: MPI decision (includes waiting for other ranks) and
+      !   either the launch of the element copy and weight computation
+      !   (completed during the next device work, e.g. the evaluation) or the
+      !   host global fallback.
+      this%t_dev = [tp - t0, t1 - tp, t2 - t1, t3 - t2, t5 - t3]
       write(log_buf, '(A,I0,A,I0,A,I0,A,I0,A,I0,A,I0)') &
            'LPT device location (rank 0): failed ', m, ', accepted by ' // &
            'element search ', n_acc, ', unresolved (all ranks) ', &
