@@ -33,15 +33,23 @@
 */
 
 /*
- * Device-controlled Newton iteration (G2, opt-in): the step of
+ * Device-controlled Newton iteration (G2, opt-in, LPT only): the step of
  * find_rst_legendre_kernel (local_interpolation.cu), repeated inside the
  * kernel until each point has converged, diverged or reached the iteration
- * limit. The arithmetic of a step is that of find_rst_legendre_kernel,
- * line by line; only the per-launch convergence flag is replaced by a
- * per-block loop. One block per point, as in the original kernel; the rst
- * of the point stays in global memory (written by thread 0, visible to the
- * block after __syncthreads) and the element coefficients are re-read from
- * global memory (cached) in every iteration.
+ * limit. One block per point.
+ *
+ * Geometry and Jacobian (G13): per coordinate c in {x,y,z} with modal
+ * coefficients h(i,j,k) and Legendre bases L, L' in r, s, t, the mapping
+ * and its three derivatives share sum-factorized intermediates:
+ *   A(j,k) = sum_i h L_i(r)      B(j,k) = sum_i h L'_i(r)    (one pass)
+ *   C(k) = sum_j A L_j(s)   D(k) = sum_j B L_j(s)   E(k) = sum_j A L'_j(s)
+ *   c = sum_k C L_k(t), dc/dr = sum_k D L_k(t), dc/ds = sum_k E L_k(t),
+ *   dc/dt = sum_k C L'_k(t)
+ * The coefficients are read once per iteration and A and C are formed once
+ * (find_rst_legendre_kernel forms A three times and C twice, reading the
+ * coefficients four times). Every sum is accumulated in the same order and
+ * precision (xT) as in find_rst_legendre_kernel, so the results are those
+ * of the original step.
  */
 
 #include <stdio.h>
@@ -73,9 +81,6 @@ __global__ void find_rst_legendre_loop_kernel(T * __restrict__ rst,
 
   const xT one = 1.0;
   const xT two = 2.0;
-  __shared__ xT dxdr, dydr, dzdr;
-  __shared__ xT dxds, dyds, dzds;
-  __shared__ xT newx, newy, newz;
   __shared__ xT r_leg[LX];
   __shared__ xT s_leg[LX];
   __shared__ xT t_leg[LX];
@@ -83,13 +88,12 @@ __global__ void find_rst_legendre_loop_kernel(T * __restrict__ rst,
   __shared__ xT ds_leg[LX];
   __shared__ xT dt_leg[LX];
 
-
-  __shared__ xT xwork[LX*LX];
-  __shared__ xT ywork[LX*LX];
-  __shared__ xT zwork[LX*LX];
-  __shared__ xT xwork2[LX];
-  __shared__ xT ywork2[LX];
-  __shared__ xT zwork2[LX];
+  /* Sum-factorized intermediates per coordinate (G13) */
+  __shared__ xT sA[3][LX*LX];
+  __shared__ xT sB[3][LX*LX];
+  __shared__ xT sC[3][LX];
+  __shared__ xT sD[3][LX];
+  __shared__ xT sE[3][LX];
 
   /* 1: keep iterating; set by thread 0 at the end of each step */
   __shared__ int s_active;
@@ -107,253 +111,80 @@ __global__ void find_rst_legendre_loop_kernel(T * __restrict__ rst,
   int iter = 0;
   while (true) {
   iter++;
-  r_leg[0] = 1.0;
-  s_leg[0] = 1.0;
-  t_leg[0] = 1.0;
-  r_leg[1] = s_rst[0];
-  s_leg[1] = s_rst[1];
-  t_leg[1] = s_rst[2];
-  dr_leg[0] = 0.0;
-  ds_leg[0] = 0.0;
-  dt_leg[0] = 0.0;
-  ds_leg[1] = 1.0;
-  dr_leg[1] = 1.0;
-  dt_leg[1] = 1.0;
-
-  for (int ii = 1; ii<LX-1; ii += 1) {
-    xT ir = ii;
-    r_leg[ii+1] = ((two*ir+one) * s_rst[0] * r_leg[ii] - ir * r_leg[ii-1] ) / (ir+one);
-    s_leg[ii+1] = ((two*ir+one) * s_rst[1] * s_leg[ii] - ir * s_leg[ii-1] ) / (ir+one);
-    t_leg[ii+1] = ((two*ir+one) * s_rst[2] * t_leg[ii] - ir * t_leg[ii-1] ) / (ir+one);
-    dr_leg[ii+1] = (ir+one) * r_leg[ii] + s_rst[0]*dr_leg[ii];
-    ds_leg[ii+1] = (ir+one) * s_leg[ii] + s_rst[1]*ds_leg[ii];
-    dt_leg[ii+1] = (ir+one) * t_leg[ii] + s_rst[2]*dt_leg[ii];
+  /* Legendre bases and derivatives: one direction per thread */
+  if (idx < 3) {
+    xT * __restrict__ L = (idx == 0) ? r_leg : (idx == 1) ? s_leg : t_leg;
+    xT * __restrict__ dL = (idx == 0) ? dr_leg : (idx == 1) ? ds_leg : dt_leg;
+    const xT q = s_rst[idx];
+    L[0] = 1.0;
+    L[1] = q;
+    dL[0] = 0.0;
+    dL[1] = 1.0;
+    for (int ii = 1; ii<LX-1; ii += 1) {
+      xT ir = ii;
+      L[ii+1] = ((two*ir+one) * q * L[ii] - ir * L[ii-1] ) / (ir+one);
+      dL[ii+1] = (ir+one) * L[ii] + q*dL[ii];
+    }
   }
   __syncthreads();
-  for (int ii = idx; ii< LX*LX; ii += str) {
-    xT xtmp = 0.0;
-    xT ytmp = 0.0;
-    xT ztmp = 0.0;
-    int j = ii;
-    int i = ii - j;
-    for( int l = 0; l < LX; l++){
-      xtmp += r_leg[i+l]*x_hat[l+LX*j+elx3];
-      ytmp += r_leg[i+l]*y_hat[l+LX*j+elx3];
-      ztmp += r_leg[i+l]*z_hat[l+LX*j+elx3];
-    }
-    xwork[ii] = xtmp;
-    ywork[ii] = ytmp;
-    zwork[ii] = ztmp;
-  }
 
-  __syncthreads();
-
-  for (int ijk = idx; ijk< LX; ijk += str) {
-    const int jk = ijk;
-    const int i = ijk - jk;
-    const int k = jk;
-    const int j = jk - k;
-    xT xtmp = 0.0;
-    xT ytmp = 0.0;
-    xT ztmp = 0.0;
-    const int ik2 = i + k*LX;
-    for( int l = 0; l < LX; l++){
-      xtmp += s_leg[l+j*LX]*xwork[l+ik2];
-      ytmp += s_leg[l+j*LX]*ywork[l+ik2];
-      ztmp += s_leg[l+j*LX]*zwork[l+ik2];
+  /* A and B: one pass over the coefficients, (coordinate, j, k) per thread */
+  for (int ii = idx; ii < 3*LX*LX; ii += str) {
+    const int c = ii / (LX*LX);
+    const int jk = ii - c*LX*LX;
+    const T * __restrict__ h = ((c == 0) ? x_hat : (c == 1) ? y_hat : z_hat)
+      + elx3 + LX*jk;
+    xT a = 0.0;
+    xT bb = 0.0;
+    for (int l = 0; l < LX; l++) {
+      const T hv = h[l];
+      a += r_leg[l]*hv;
+      bb += dr_leg[l]*hv;
     }
-    xwork2[ijk] = xtmp;
-    ywork2[ijk] = ytmp;
-    zwork2[ijk] = ztmp;
-  }
-
-  if(idx==0){
-    const int ijk = idx;
-    const int jk = ijk;
-    const int i = ijk - jk;
-    const int k = jk ;
-    const int j = jk - k;
-    const int ij2 = i + j;
-    xT xtmp = 0.0;
-    xT ytmp = 0.0;
-    xT ztmp = 0.0;
-    for( int l = 0; l < LX; l++){
-      xtmp += t_leg[l+k*LX]*xwork2[ij2 + l];
-      ytmp += t_leg[l+k*LX]*ywork2[ij2 + l];
-      ztmp += t_leg[l+k*LX]*zwork2[ij2 + l];
-    }
-    newx = xtmp;
-    newy = ytmp;
-    newz = ztmp;
-  //printf("gpu leg and xhat pt rst1 %lf, %lf, %lf, %d, %lf\n",r_leg[5], dr_leg[5],x_hat[elx3],pt, rst[3*pt]);
+    sA[c][jk] = a;
+    sB[c][jk] = bb;
   }
   __syncthreads();
-  for (int ii = idx; ii< LX*LX; ii += str) {
-    xT xtmp = 0.0;
-    xT ytmp = 0.0;
-    xT ztmp = 0.0;
-    int j = ii;
-    int i = ii - j;
-    for( int l = 0; l < LX; l++){
-      xtmp += dr_leg[i+l]*x_hat[l+LX*j+elx3];
-      ytmp += dr_leg[i+l]*y_hat[l+LX*j+elx3];
-      ztmp += dr_leg[i+l]*z_hat[l+LX*j+elx3];
+
+  /* C, D and E: (coordinate, k) per thread */
+  for (int ii = idx; ii < 3*LX; ii += str) {
+    const int c = ii / LX;
+    const int k = ii - c*LX;
+    const xT * __restrict__ Ak = &sA[c][k*LX];
+    const xT * __restrict__ Bk = &sB[c][k*LX];
+    xT cc = 0.0;
+    xT d = 0.0;
+    xT ee = 0.0;
+    for (int l = 0; l < LX; l++) {
+      const xT av = Ak[l];
+      cc += s_leg[l]*av;
+      d += s_leg[l]*Bk[l];
+      ee += ds_leg[l]*av;
     }
-    xwork[ii] = xtmp;
-    ywork[ii] = ytmp;
-    zwork[ii] = ztmp;
+    sC[c][k] = cc;
+    sD[c][k] = d;
+    sE[c][k] = ee;
   }
-
-  __syncthreads();
-
-  for (int ijk = idx; ijk< LX; ijk += str) {
-    const int jk = ijk;
-    const int i = ijk - jk;
-    const int k = jk;
-    const int j = jk - k;
-    xT xtmp = 0.0;
-    xT ytmp = 0.0;
-    xT ztmp = 0.0;
-    const int ik2 = i + k*LX;
-    for( int l = 0; l < LX; l++){
-      xtmp += s_leg[l+j*LX]*xwork[l+ik2];
-      ytmp += s_leg[l+j*LX]*ywork[l+ik2];
-      ztmp += s_leg[l+j*LX]*zwork[l+ik2];
-    }
-    xwork2[ijk] = xtmp;
-    ywork2[ijk] = ytmp;
-    zwork2[ijk] = ztmp;
-  }
-
-
-  if (idx == 0) {
-    const int ijk = idx;
-    const int jk = ijk;
-    const int i = ijk - jk;
-    const int k = jk ;
-    const int j = jk - k;
-    xT xtmp = 0.0;
-    xT ytmp = 0.0;
-    xT ztmp = 0.0;
-    const int ij2 = i + j;
-    for( int l = 0; l < LX; l++){
-      xtmp += t_leg[l+k*LX]*xwork2[ij2 + l];
-      ytmp += t_leg[l+k*LX]*ywork2[ij2 + l];
-      ztmp += t_leg[l+k*LX]*zwork2[ij2 + l];
-    }
-    dxdr = xtmp;
-    dydr = ytmp;
-    dzdr = ztmp;
-  }
-
-  __syncthreads();
-  for (int ii = idx; ii< LX*LX; ii += str) {
-    xT xtmp = 0.0;
-    xT ytmp = 0.0;
-    xT ztmp = 0.0;
-    int j = ii;
-    int i = ii - j;
-    for( int l = 0; l < LX; l++){
-      xtmp += r_leg[i+l]*x_hat[l+LX*j+elx3];
-      ytmp += r_leg[i+l]*y_hat[l+LX*j+elx3];
-      ztmp += r_leg[i+l]*z_hat[l+LX*j+elx3];
-    }
-    xwork[ii] = xtmp;
-    ywork[ii] = ytmp;
-    zwork[ii] = ztmp;
-  }
-
-  __syncthreads();
-
-  for (int ijk = idx; ijk< LX; ijk += str) {
-    const int jk = ijk;
-    const int i = ijk - jk;
-    const int k = jk;
-    const int j = jk - k;
-    xT xtmp = 0.0;
-    xT ytmp = 0.0;
-    xT ztmp = 0.0;
-    const int ik2 = i + k*LX;
-    for( int l = 0; l < LX; l++){
-      xtmp += ds_leg[l+j*LX]*xwork[l+ik2];
-      ytmp += ds_leg[l+j*LX]*ywork[l+ik2];
-      ztmp += ds_leg[l+j*LX]*zwork[l+ik2];
-    }
-    xwork2[ijk] = xtmp;
-    ywork2[ijk] = ytmp;
-    zwork2[ijk] = ztmp;
-  }
-
-
-  if (idx == 0) {
-    const int ijk = idx;
-    const int jk = ijk;
-    const int i = ijk - jk;
-    const int k = jk ;
-    const int j = jk - k;
-    xT xtmp = 0.0;
-    xT ytmp = 0.0;
-    xT ztmp = 0.0;
-    const int ij2 = i + j;
-    for( int l = 0; l < LX; l++){
-      xtmp += t_leg[l+k*LX]*xwork2[ij2 + l];
-      ytmp += t_leg[l+k*LX]*ywork2[ij2 + l];
-      ztmp += t_leg[l+k*LX]*zwork2[ij2 + l];
-    }
-    dxds = xtmp;
-    dyds = ytmp;
-    dzds = ztmp;
-  }
-
-  __syncthreads();
-  for (int ii = idx; ii< LX*LX; ii += str) {
-    xT xtmp = 0.0;
-    xT ytmp = 0.0;
-    xT ztmp = 0.0;
-    int j = ii;
-    int i = ii - j;
-    for( int l = 0; l < LX; l++){
-      xtmp += r_leg[i+l]*x_hat[l+LX*j+elx3];
-      ytmp += r_leg[i+l]*y_hat[l+LX*j+elx3];
-      ztmp += r_leg[i+l]*z_hat[l+LX*j+elx3];
-    }
-    xwork[ii] = xtmp;
-    ywork[ii] = ytmp;
-    zwork[ii] = ztmp;
-  }
-
-  __syncthreads();
-
-  for (int ijk = idx; ijk< LX; ijk += str) {
-    const int jk = ijk;
-    const int i = ijk - jk;
-    const int k = jk;
-    const int j = jk - k;
-    xT xtmp = 0.0;
-    xT ytmp = 0.0;
-    xT ztmp = 0.0;
-    const int ik2 = i + k*LX;
-    for( int l = 0; l < LX; l++){
-      xtmp += s_leg[l+j*LX]*xwork[l+ik2];
-      ytmp += s_leg[l+j*LX]*ywork[l+ik2];
-      ztmp += s_leg[l+j*LX]*zwork[l+ik2];
-    }
-    xwork2[ijk] = xtmp;
-    ywork2[ijk] = ytmp;
-    zwork2[ijk] = ztmp;
-  }
-
   __syncthreads();
 
   if( idx == 0){
-    xT xtmp = 0.0;
-    xT ytmp = 0.0;
-    xT ztmp = 0.0;
-    for( int l = 0; l < LX; l++){
-      xtmp += dt_leg[l]*xwork2[l];
-      ytmp += dt_leg[l]*ywork2[l];
-      ztmp += dt_leg[l]*zwork2[l];
+    /* Mapping and Jacobian columns: g[c] = (value, d/dr, d/ds, d/dt) */
+    xT g[3][4];
+#pragma unroll
+    for (int c = 0; c < 3; c++) {
+      xT v = 0.0, gr = 0.0, gs = 0.0, gt = 0.0;
+      for (int l = 0; l < LX; l++) {
+        const xT cv = sC[c][l];
+        v += t_leg[l]*cv;
+        gr += t_leg[l]*sD[c][l];
+        gs += t_leg[l]*sE[c][l];
+        gt += dt_leg[l]*cv;
+      }
+      g[c][0] = v; g[c][1] = gr; g[c][2] = gs; g[c][3] = gt;
     }
+    const xT newx = g[0][0], newy = g[1][0], newz = g[2][0];
+    const xT dxdr = g[0][1], dydr = g[1][1], dzdr = g[2][1];
+    const xT dxds = g[0][2], dyds = g[1][2], dzds = g[2][2];
     xT jacdet;
     xT jacdetinv;
     xT drdx, drdy, drdz;
@@ -363,11 +194,10 @@ __global__ void find_rst_legendre_loop_kernel(T * __restrict__ rst,
     xT rstd[3];
     xT rstdiff;
     xT tol2;
-    xT leg_outside;
 
-    dxdt = xtmp;
-    dydt = ytmp;
-    dzdt = ztmp;
+    dxdt = g[0][3];
+    dydt = g[1][3];
+    dzdt = g[2][3];
    //printf("rlegdrleg %lf %lf %f \n",r_leg[5], dr_leg[5],x_hat[elx3]);
 
     jacdet = (dxdr * dyds * dzdt)
@@ -378,7 +208,6 @@ __global__ void find_rst_legendre_loop_kernel(T * __restrict__ rst,
            - (dxdt * dyds * dzdr);
 
     jacdetinv = one / jacdet;
-   //check legendre polynoimial, rst, and xhat
 
     drdx =(dyds*dzdt - dydt*dzds);
     drdy =(dxdt*dzds - dxds*dzdt);
@@ -389,7 +218,6 @@ __global__ void find_rst_legendre_loop_kernel(T * __restrict__ rst,
     dtdx =(dydr*dzds - dyds*dzdr);
     dtdy =(dxds*dzdr - dxdr*dzds);
     dtdz =(dxdr*dyds - dxds*dydr);
-    //printf("newx gpu %lf \n",newx);
     resx[pt] = pt_x[pt]-newx;
     resy[pt] = pt_y[pt]-newy;
     resz[pt] = pt_z[pt]-newz;
@@ -415,10 +243,6 @@ __global__ void find_rst_legendre_loop_kernel(T * __restrict__ rst,
       atomicAdd(&iter_stats[0], iter);
       atomicMax(&iter_stats[1], iter);
     }
-    //leg_outside = LX*LX*(LX-one)*(LX-one)/4.0;
-    //if(r_leg[LX-1]*r_leg[LX-1] > leg_outside) conv_pts[pt] = true;
-    //if(s_leg[LX-1]*s_leg[LX-1] > leg_outside) conv_pts[pt] = true;
-    //if(t_leg[LX-1]*t_leg[LX-1] > leg_outside) conv_pts[pt] = true;
 
   }
   __syncthreads();
