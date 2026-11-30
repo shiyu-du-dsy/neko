@@ -61,7 +61,7 @@ module lpt
   use lpt_wall_geometry, only : lpt_wall_geometry_t
   use neko_config, only : NEKO_BCKND_DEVICE
   use comm, only : pe_rank, NEKO_COMM
-  use mpi_f08, only : MPI_Allreduce, MPI_INTEGER, MPI_SUM
+  use mpi_f08, only : MPI_Allreduce, MPI_INTEGER, MPI_SUM, MPI_Wtime
   use csv_file, only : csv_file_t
   use vector, only : vector_t, vector_ptr_t
   use particles, only : particles_t
@@ -639,11 +639,15 @@ contains
     class(lpt_t), intent(inout) :: this
     type(vector_t), pointer :: u_fluid, v_fluid, w_fluid
     integer :: ind(3)
+    real(kind=dp) :: t0
+    character(len=LOG_SIZE) :: log_buf
 
     call profiler_start_region('LPT_migrate_interp')
 
     call this%migration%migrate_particles(this%global_interp, &
          this%periodic_bc, this%inertia, this%particles)
+
+    t0 = MPI_Wtime()
 
     call neko_scratch_registry%request(u_fluid, ind(1), &
          this%particles%n, .false.)
@@ -665,6 +669,11 @@ contains
     end if
 
     call neko_scratch_registry%relinquish(ind)
+
+    ! Host wall time; device work may still be in flight
+    write(log_buf, '(A,E10.3)') 'LPT interpolation: time (s, rank 0) ', &
+         MPI_Wtime() - t0
+    call neko_log%message(log_buf)
 
     call profiler_end_region('LPT_migrate_interp')
   end subroutine update_current_rhs
@@ -689,6 +698,8 @@ contains
     type(time_state_t), intent(in) :: time
     type(vector_t), pointer :: x_old, y_old, z_old, u_old, v_old, w_old
     integer :: ind(6)
+    real(kind=dp) :: t0
+    character(len=LOG_SIZE) :: log_buf
 
     associate(x => this%particles%x, y => this%particles%y, &
          z => this%particles%z, u => this%particles%u, &
@@ -714,6 +725,7 @@ contains
       if (abs(this%lpt_time%dt) .le. epsilon(1.0_rp)) return
 
       call profiler_start_region('LPT_time_integration')
+      t0 = MPI_Wtime()
 
       call neko_scratch_registry%request(x_old, ind(1), n, .false.)
       call neko_scratch_registry%request(y_old, ind(2), n, .false.)
@@ -761,6 +773,11 @@ contains
       end if
 
       call neko_scratch_registry%relinquish(ind)
+
+      ! Host wall time; device work may still be in flight
+      write(log_buf, '(A,E10.3)') 'LPT time integration: time (s, rank 0) ', &
+           MPI_Wtime() - t0
+      call neko_log%message(log_buf)
 
     end associate
 

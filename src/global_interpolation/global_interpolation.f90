@@ -1691,8 +1691,9 @@ contains
   !! @param res_known Residuals of the known points.
   !! @param n_solves Optional, number of Newton solves (element candidates)
   !! performed by the local element search of this call.
+  !! @param verbose Optional, write the log section (default true).
   subroutine global_interpolation_find_local_first(this, x, y, z, n_points, &
-       known, el_known, rst_known, res_known, n_solves)
+       known, el_known, rst_known, res_known, n_solves, verbose)
     class(global_interpolation_t), target, intent(inout) :: this
     integer, intent(in) :: n_points
     real(kind=rp), intent(in) :: x(n_points)
@@ -1703,6 +1704,8 @@ contains
     real(kind=rp), intent(in), optional :: rst_known(3, n_points)
     real(kind=rp), intent(in), optional :: res_known(3, n_points)
     integer, intent(out), optional :: n_solves
+    logical, intent(in), optional :: verbose
+    logical :: verb
     real(kind=rp), allocatable :: res(:,:), xyz_sub(:,:), rst_sub(:,:)
     real(kind=rp), allocatable :: res_sub(:,:)
     integer, allocatable :: unres_idx(:), pe_sub(:), el_sub(:)
@@ -1715,10 +1718,12 @@ contains
     logical, allocatable :: valid(:)
     character(len=8000) :: log_buf
 
+    verb = .true.
+    if (present(verbose)) verb = verbose
     t0 = MPI_Wtime()
-    call neko_log%section('Global Interpolation')
+    if (verb) call neko_log%section('Global Interpolation')
     write(log_buf, '(A)') 'Global interpolation, finding points (local first)'
-    call neko_log%message(log_buf)
+    if (verb) call neko_log%message(log_buf)
     call this%free_points()
     call this%free_points_local()
     this%n_points = n_points
@@ -1814,32 +1819,32 @@ contains
     write(log_buf, '(A,E15.7)') &
          'Element candidates found, now time for finding rst, time ' // &
          'since start of find_points (s):', t_setup - t0 + t_el
-    call neko_log%message(log_buf)
+    if (verb) call neko_log%message(log_buf)
     write(log_buf, '(A,E15.7)') &
          'Found rst with Newton iteration, time (s):', t_newton
-    call neko_log%message(log_buf)
+    if (verb) call neko_log%message(log_buf)
     write(log_buf, '(A)') &
          'Checking validity of points and choosing best candidates.'
-    call neko_log%message(log_buf)
+    if (verb) call neko_log%message(log_buf)
     write(log_buf, '(A,E15.7)') &
          'Chose best candidates and classified points, time (s):', &
          t_class - t_find + (t_find - t_setup - t_el - t_newton)
-    call neko_log%message(log_buf)
+    if (verb) call neko_log%message(log_buf)
     if (present(known)) then
        write(log_buf, '(A,I0,A,I0)') &
             'Points located by the caller (not searched): ', &
             counts(3), ', searched: ', counts(1) + counts(2) - counts(3)
-       call neko_log%message(log_buf)
+       if (verb) call neko_log%message(log_buf)
     end if
     write(log_buf, '(A,I0,A,I0,A,F7.3,A)') &
          'Points located on their current rank: ', counts(1), &
          ', unresolved: ', counts(2), ' (', 100.0_dp * &
          real(counts(2), dp) / real(max(1, counts(1) + counts(2)), dp), ' %)'
-    call neko_log%message(log_buf)
+    if (verb) call neko_log%message(log_buf)
     write(log_buf, '(A,E15.7)') &
          'Local point location done, time since start of find_points (s):', &
          t1 - t0
-    call neko_log%message(log_buf)
+    if (verb) call neko_log%message(log_buf)
 
     if (counts(2) .eq. 0) then
        ! 3. Every point is owned by this rank, in input order. Build the
@@ -1871,7 +1876,7 @@ contains
        ! 4. Global fallback for the unresolved subset (collective)
        write(log_buf, '(A)') &
             'Global search for the unresolved points'
-       call neko_log%message(log_buf)
+       if (verb) call neko_log%message(log_buf)
        allocate(xyz_sub(3, n_unres), rst_sub(3, n_unres))
        allocate(pe_sub(n_unres), el_sub(n_unres))
        do k = 1, n_unres
@@ -1899,23 +1904,23 @@ contains
     if (counts(2) .eq. 0) then
        write(log_buf, '(A)') &
             'No unresolved points, global search skipped.'
-       call neko_log%message(log_buf)
+       if (verb) call neko_log%message(log_buf)
     else
        write(log_buf, '(A,E15.7)') &
             'Packed unresolved points, time (s):', t_pack
-       call neko_log%message(log_buf)
+       if (verb) call neko_log%message(log_buf)
        write(log_buf, '(A,E15.7)') &
             'Global search for unresolved points, time (s):', t2 - t1
-       call neko_log%message(log_buf)
+       if (verb) call neko_log%message(log_buf)
     end if
     write(log_buf, '(A,E15.7)') &
          'Merged local and global results, time (s):', t3 - t2
-    call neko_log%message(log_buf)
+    if (verb) call neko_log%message(log_buf)
     write(log_buf, '(A,E15.7)') 'Global interpolation find points ' // &
          'done, time (s):', t3 - t0
-    call neko_log%message(log_buf)
-    call neko_log%end_section()
-    call neko_log%newline()
+    if (verb) call neko_log%message(log_buf)
+    if (verb) call neko_log%end_section()
+    if (verb) call neko_log%newline()
 
 
   end subroutine global_interpolation_find_local_first

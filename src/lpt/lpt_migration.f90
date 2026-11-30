@@ -312,7 +312,7 @@ contains
     integer :: pe_counts(6)
     integer :: all_counts(11)
     integer :: last_sweeps
-    real(kind=dp) :: t0
+    real(kind=dp) :: t0, t_loc
     character(len=256) :: log_buf
     logical :: dev, dev_final
 
@@ -356,6 +356,7 @@ contains
       ! so locate them locally first. The resulting rank maps follow the
       ! same contract as find_points.
       call profiler_start_region('LPT_locate_particles')
+      t_loc = MPI_Wtime()
       pe_counts = 0
       last_sweeps = -1
       dev_final = .false.
@@ -373,6 +374,7 @@ contains
               pe_counts, last_sweeps)
       end if
       call profiler_end_region('LPT_locate_particles')
+      t_loc = MPI_Wtime() - t_loc
 
       t0 = MPI_Wtime()
       migration_needed = .false.
@@ -447,46 +449,20 @@ contains
       pe_counts = all_counts(6:11)
       n_global = counts(1) - counts(5)
       if (this%local_first) then
-         write(log_buf, '(A,I0,A,I0,A,F7.3,A)') &
-              'LPT previous element: tried ', pe_counts(2), ', located ', &
-              pe_counts(3), ' (', 100.0_dp * real(pe_counts(3), dp) / &
-              real(max(1, pe_counts(1)), dp), ' % of all)'
-         call neko_log%message(log_buf)
-         write(log_buf, '(A,I0,A,I0,A,I0)') &
-              'LPT Newton solves: previous element warm ', pe_counts(5), &
-              ', cold ', pe_counts(2) - pe_counts(5), &
-              ', element search (cold) ', pe_counts(4)
-         call neko_log%message(log_buf)
-         write(log_buf, '(A,I0,A,I0,A,F7.3,A,I0)') &
-              'LPT warm start: located ', pe_counts(6), ' of ', &
-              pe_counts(5), ' (', 100.0_dp * real(pe_counts(6), dp) / &
-              real(max(1, pe_counts(5)), dp), ' %), failures ', &
-              pe_counts(5) - pe_counts(6)
-         call neko_log%message(log_buf)
-         ! Device solves iterate until every point has converged: the sweep
-         ! count is the largest per-point iteration count (-1: CPU, where
-         ! iterations are not counted).
-         write(log_buf, '(A,I0,A,I0)') &
-              'LPT previous-element Newton sweeps (rank 0): ', last_sweeps, &
-              ', max so far ', this%max_sweeps
-         call neko_log%message(log_buf)
-         if (dev) then
-            write(log_buf, '(A,5(1X,E10.3))') 'LPT device location ' // &
-                 'times (s, rank 0, host wall): prep/newton/' // &
-                 'validate+compact/fallback+merge/mpi+finalize', this%t_dev
-         else
-            write(log_buf, '(A,5(1X,E10.3))') 'LPT prev-element times ' // &
-                 '(s): lookup/newton/validate/search/cache', this%t_pe
-         end if
-         call neko_log%message(log_buf)
+         ! pe_counts: 1 particles, 2 previous element tried, 3 located there
+         write(log_buf, '(A,I0,A,I0,A,I0,A,E10.3)') &
+              'LPT localization: particles ', pe_counts(1), &
+              ', previous element ', pe_counts(3), ', search ', &
+              pe_counts(1) - pe_counts(3), ', time (s, rank 0) ', t_loc
+      else
+         write(log_buf, '(A,I0,A,E10.3)') 'LPT localization: particles ', &
+              counts(1), ', time (s, rank 0) ', t_loc
       end if
-      write(log_buf, '(A,I0,A,I0,A,I0,A,I0)') 'LPT migration: retained ', &
-           counts(2), ', out ', counts(3), ', in ', counts(4), &
-           ', lost ', counts(5)
       call neko_log%message(log_buf)
-      write(log_buf, '(A,4(1X,E11.4))') &
-           ' t pack/comm/merge/tot (s):', plan%t_pack, plan%t_comm, &
-           plan%t_merge, MPI_Wtime() - t0
+      write(log_buf, '(A,I0,A,I0,A,I0,A,I0,A,E10.3)') &
+           'LPT migration: retained ', counts(2), ', out ', counts(3), &
+           ', in ', counts(4), ', lost ', counts(5), ', time (s, rank 0) ', &
+           MPI_Wtime() - t0
       call neko_log%message(log_buf)
       call plan%free()
 
@@ -838,7 +814,8 @@ contains
     ! 3. Element search (and global search) for the remaining particles
     call profiler_start_region('LPT_locate_fallback')
     call gi%find_points_local_first(particles%x%x, particles%y%x, &
-         particles%z%x, n, known, el_known, rst_known, res_known, n_solves)
+         particles%z%x, n, known, el_known, rst_known, res_known, n_solves, &
+         verbose = .false.)
     call profiler_end_region('LPT_locate_fallback')
     pe_counts(4) = n_solves
     deallocate(known, el_known, rst_known, res_known)
@@ -1031,7 +1008,6 @@ contains
     real(kind=rp), allocatable :: rst_h(:,:), res_h(:,:)
     logical, allocatable :: known(:)
     real(kind=dp) :: t0, tp, t1, t2, t3, t4, t5
-    character(len=256) :: log_buf
 
     associate(dws => this%dws, x => particles%x, y => particles%y, &
          z => particles%z)
@@ -1197,7 +1173,7 @@ contains
             known(unres(k)) = .false.
          end do
          call gi%find_points_local_first(x%x, y%x, z%x, n, known, el_h, &
-              rst_h, res_h)
+              rst_h, res_h, verbose = .false.)
          dws%valid = .false.
          deallocate(el_h, rst_h, res_h, known)
          call profiler_end_region('LPT_global_fallback')
@@ -1225,18 +1201,6 @@ contains
       !   (completed during the next device work, e.g. the evaluation) or the
       !   host global fallback.
       this%t_dev = [tp - t0, t1 - tp, t2 - t1, t3 - t2, t5 - t3]
-      write(log_buf, '(A,I0,A,F6.2,A,I0)') &
-           'LPT previous-element Newton (rank 0): solves ', cnt(1), &
-           ', mean iterations ', real(stats(1), dp) / &
-           real(max(1, cnt(1)), dp), ', max iterations ', stats(2)
-      call neko_log%message(log_buf)
-      write(log_buf, '(A,I0,A,I0,A,I0,A,I0,A,I0,A,I0)') &
-           'LPT device location (rank 0): failed ', m, ', accepted by ' // &
-           'element search ', n_acc, ', unresolved (all ranks) ', &
-           u_glob(1), ', workspace allocations ', dws%n_allocs, &
-           ', weight allocations ', gi%local_interp%n_weight_allocs, &
-           ', weight capacity ', gi%local_interp%capacity
-      call neko_log%message(log_buf)
       deallocate(unres)
     end associate
   end subroutine locate_device
