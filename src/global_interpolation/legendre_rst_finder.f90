@@ -41,7 +41,8 @@ module legendre_rst_finder
   use matrix, only: matrix_t
   use math, only: NEKO_EPS, matinv39
   use tensor_cpu, only: tnsr3d_cpu, tnsr3d_interp_grad_cpu, tnsr3d_el_cpu
-  use device_local_interpolation, only: device_find_rst_legendre
+  use device_local_interpolation, only: device_find_rst_legendre, &
+       device_find_rst_legendre_loop, DEVICE_FIND_RST_LOOP_NATIVE
   use, intrinsic :: iso_c_binding, only: c_ptr, c_null_ptr
   use device, only: device_alloc, device_free, device_memcpy, &
        device_get_ptr, glb_cmd_queue
@@ -62,7 +63,9 @@ module legendre_rst_finder
      type(vector_t) :: conv_pts
      !> Number of Newton sweeps of the last device solve (diagnostics; the
      !! device iteration runs until all points have converged, so this is
-     !! the largest per-point iteration count of the batch). -1 on the CPU.
+     !! the largest per-point iteration count of the batch). -1 on the CPU,
+     !! -2 for the device-controlled iteration (see iter_stats_d of
+     !! find_from_guess_device).
      integer :: n_sweeps = -1
    contains
      procedure, pass(this) :: init => legendre_rst_finder_init
@@ -168,7 +171,7 @@ contains
 !! @param resy A vector to store the residuals in the y-direction.
 !! @param resz A vector to store the residuals in the z-direction.
   subroutine legendre_rst_finder_find(this, rst_local_cand, x_t, y_t, z_t, &
-       el_cands, n_point_cand, resx, resy, resz, fused)
+       el_cands, n_point_cand, resx, resy, resz, fused, looped)
     class(legendre_rst_finder_t), intent(inout) :: this
     type(matrix_t), intent(inout) :: rst_local_cand
     type(vector_t), intent(in) :: x_t, y_t, z_t
@@ -181,10 +184,16 @@ contains
     !! can change the choice between equally valid candidate elements.
     !! Opt-in for LPT only; the default keeps the original numerics.
     logical, intent(in), optional :: fused
-    logical :: use_fused
+    !> Optional (device backends with native support; opt-in for LPT):
+    !! iterate inside one kernel launch per batch instead of one launch and
+    !! convergence reduction per sweep. Same step, stopping rules and limit.
+    logical, intent(in), optional :: looped
+    logical :: use_fused, use_loop
 
     use_fused = .false.
     if (present(fused)) use_fused = fused
+    use_loop = .false.
+    if (present(looped)) use_loop = looped
 
     !> Find the elements that contain the points
     if (n_point_cand .lt. 1) return
@@ -193,7 +202,7 @@ contains
     rst_local_cand = 0.0_rp
 
     call legendre_rst_finder_solve(this, rst_local_cand, x_t, y_t, z_t, &
-         el_cands, n_point_cand, resx, resy, resz, use_fused)
+         el_cands, n_point_cand, resx, resy, resz, use_fused, use_loop)
 
   end subroutine legendre_rst_finder_find
 
@@ -205,7 +214,7 @@ contains
   !! @param rst_local_cand Initial guesses on input, results on output.
   !! @note Arguments as for find.
   subroutine legendre_rst_finder_find_from_guess(this, rst_local_cand, &
-       x_t, y_t, z_t, el_cands, n_point_cand, resx, resy, resz, fused)
+       x_t, y_t, z_t, el_cands, n_point_cand, resx, resy, resz, fused, looped)
     class(legendre_rst_finder_t), intent(inout) :: this
     type(matrix_t), intent(inout) :: rst_local_cand
     type(vector_t), intent(in) :: x_t, y_t, z_t
@@ -213,14 +222,17 @@ contains
     integer, intent(inout) :: el_cands(:)
     type(vector_t), intent(inout) :: resx, resy, resz
     logical, intent(in), optional :: fused
-    logical :: use_fused
+    logical, intent(in), optional :: looped
+    logical :: use_fused, use_loop
 
     use_fused = .false.
     if (present(fused)) use_fused = fused
+    use_loop = .false.
+    if (present(looped)) use_loop = looped
     if (n_point_cand .lt. 1) return
 
     call legendre_rst_finder_solve(this, rst_local_cand, x_t, y_t, z_t, &
-         el_cands, n_point_cand, resx, resy, resz, use_fused)
+         el_cands, n_point_cand, resx, resy, resz, use_fused, use_loop)
 
   end subroutine legendre_rst_finder_find_from_guess
 
@@ -229,17 +241,33 @@ contains
   !! the point coordinates, el_d the (0-based) elements to search in and
   !! resx_d, resy_d, resz_d receive the residuals. Same kernel, convergence
   !! criterion, tolerance and iteration limit as find.
+  !! @param looped Optional: device-controlled iteration (one launch, see
+  !! find); falls back to the host-controlled iteration where unavailable.
+  !! @param iter_stats_d Optional device integers [sum, max] of the
+  !! per-point iteration counts (device-controlled iteration only).
   subroutine legendre_rst_finder_find_from_guess_device(this, rst_d, x_d, &
-       y_d, z_d, el_d, n, resx_d, resy_d, resz_d)
+       y_d, z_d, el_d, n, resx_d, resy_d, resz_d, looped, iter_stats_d)
     class(legendre_rst_finder_t), intent(inout) :: this
     type(c_ptr), intent(inout) :: rst_d
     type(c_ptr), intent(in) :: x_d, y_d, z_d, el_d
     type(c_ptr), intent(inout) :: resx_d, resy_d, resz_d
     integer, intent(in) :: n
+    logical, intent(in), optional :: looped
+    type(c_ptr), intent(in), optional :: iter_stats_d
+    type(c_ptr) :: stats_d
 
     if (NEKO_BCKND_DEVICE .ne. 1) &
          call neko_error('find_from_guess_device requires a device backend')
     if (n .lt. 1) return
+    if (present(looped)) then
+       if (looped .and. DEVICE_FIND_RST_LOOP_NATIVE) then
+          stats_d = c_null_ptr
+          if (present(iter_stats_d)) stats_d = iter_stats_d
+          call find_rst_legendre_device_loop(this, rst_d, x_d, y_d, z_d, &
+               el_d, n, resx_d, resy_d, resz_d, stats_d)
+          return
+       end if
+    end if
     call find_rst_legendre_device(this, rst_d, x_d, y_d, z_d, el_d, n, &
          resx_d, resy_d, resz_d)
   end subroutine legendre_rst_finder_find_from_guess_device
@@ -247,18 +275,24 @@ contains
   !> Backend dispatch of the Newton iteration; rst_local_cand holds the
   !! initial guesses on input.
   subroutine legendre_rst_finder_solve(this, rst_local_cand, x_t, y_t, z_t, &
-       el_cands, n_point_cand, resx, resy, resz, use_fused)
+       el_cands, n_point_cand, resx, resy, resz, use_fused, use_loop)
     class(legendre_rst_finder_t), intent(inout) :: this
     type(matrix_t), intent(inout) :: rst_local_cand
     type(vector_t), intent(in) :: x_t, y_t, z_t
     integer, intent(in) :: n_point_cand
     integer, intent(inout) :: el_cands(:)
     type(vector_t), intent(inout) :: resx, resy, resz
-    logical, intent(in) :: use_fused
+    logical, intent(in) :: use_fused, use_loop
     type(c_ptr) :: el_cands_d
 
     if (NEKO_BCKND_DEVICE .eq. 1) then
        el_cands_d = device_get_ptr(el_cands)
+       if (use_loop .and. DEVICE_FIND_RST_LOOP_NATIVE) then
+          call find_rst_legendre_device_loop(this, rst_local_cand%x_d, &
+               x_t%x_d, y_t%x_d, z_t%x_d, el_cands_d, n_point_cand, &
+               resx%x_d, resy%x_d, resz%x_d, c_null_ptr)
+          return
+       end if
        call find_rst_legendre_device(this, rst_local_cand%x_d, &
             x_t%x_d, y_t%x_d, z_t%x_d, &
             el_cands_d, n_point_cand, &
@@ -318,6 +352,29 @@ contains
 
     end associate
   end subroutine find_rst_legendre_device
+
+  !> Device-controlled Newton iteration (one kernel launch; no per-sweep
+  !! convergence reduction or synchronisation). Same step, stopping rules
+  !! and iteration limit as find_rst_legendre_device.
+  subroutine find_rst_legendre_device_loop(this, rst, pt_x, pt_y, pt_z, &
+       el_list, n_pts, resx, resy, resz, iter_stats)
+    type(legendre_rst_finder_t), intent(inout) :: this
+    type(c_ptr), intent(inout) :: rst
+    type(c_ptr), intent(in) :: pt_x, pt_y, pt_z
+    type(c_ptr), intent(in) :: el_list
+    type(c_ptr), intent(inout) :: resx, resy, resz
+    type(c_ptr), intent(in) :: iter_stats
+    integer, intent(in) :: n_pts
+    type(c_ptr) :: px, py, pz, el, st
+
+    if (n_pts .eq. 0) return
+    px = pt_x; py = pt_y; pz = pt_z; el = el_list; st = iter_stats
+    call device_find_rst_legendre_loop(rst, px, py, pz, &
+         this%x_hat%x_d, this%y_hat%x_d, this%z_hat%x_d, &
+         resx, resy, resz, this%Xh%lx, el, n_pts, this%tol, &
+         this%max_iter, st)
+    this%n_sweeps = -2
+  end subroutine find_rst_legendre_device_loop
 
   !> Using the Legendre polynomials to find the rst coordinates.
   !! @param rst holds the computed rst values

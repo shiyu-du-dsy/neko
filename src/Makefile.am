@@ -684,6 +684,7 @@ libneko_la_SOURCES += \
 	scalar/bcknd/device/cuda/scalar_residual.cu\
 	sem/bcknd/device/cuda/coef.cu\
 	sem/bcknd/device/cuda/local_interpolation.cu\
+	sem/bcknd/device/cuda/find_rst_legendre_loop.cu\
 	global_interpolation/bcknd/device/cuda/cartesian_el_finder.cu\
 	filter/bcknd/device/cuda/mappings.cu\
 	lpt/bcknd/device/cuda/lpt_periodic_bc.cu\

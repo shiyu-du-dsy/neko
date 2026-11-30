@@ -1149,8 +1149,10 @@ contains
     logical, intent(out), optional :: valid(n_points)
     real(kind=dp), intent(out), optional :: time_el_search
     real(kind=dp), intent(out), optional :: time_newton
-    !> Optional: use the fused CPU Newton evaluation (LPT entry points only,
-    !! see legendre_rst_finder_t%find). Default: original numerics.
+    !> Optional (LPT entry points only): use the fused CPU Newton evaluation
+    !! and, on device backends with native support, the device-controlled
+    !! Newton iteration (see legendre_rst_finder_t%find). Default: original
+    !! numerics and host-controlled iteration.
     logical, intent(in), optional :: fast
     type(stack_i4_t), target :: all_el_candidates
     integer, contiguous, pointer :: el_cands(:)
@@ -1244,7 +1246,8 @@ contains
        call this%rst_finder%find(this%ws_rst, &
             this%ws_x, this%ws_y, this%ws_z, &
             this%ws_cand, n_point_cand, &
-            this%ws_resx, this%ws_resy, this%ws_resz, fused = fast)
+            this%ws_resx, this%ws_resy, this%ws_resz, fused = fast, &
+            looped = fast)
     end if
     if (NEKO_BCKND_DEVICE .eq. 1 .and. n_point_cand .gt. 0) then
        call device_memcpy(this%ws_rst%x, this%ws_rst%x_d, 3 * n_point_cand, &
@@ -1482,11 +1485,11 @@ contains
        end if
        call this%rst_finder%find_from_guess(this%ws_rst, this%ws_x, &
             this%ws_y, this%ws_z, this%ws_cand, n, this%ws_resx, &
-            this%ws_resy, this%ws_resz, fused = .true.)
+            this%ws_resy, this%ws_resz, fused = .true., looped = .true.)
     else
        call this%rst_finder%find(this%ws_rst, this%ws_x, this%ws_y, &
             this%ws_z, this%ws_cand, n, this%ws_resx, this%ws_resy, &
-            this%ws_resz, fused = .true.)
+            this%ws_resz, fused = .true., looped = .true.)
     end if
     if (NEKO_BCKND_DEVICE .eq. 1) then
        call device_memcpy(this%ws_rst%x, this%ws_rst%x_d, 3 * n, &

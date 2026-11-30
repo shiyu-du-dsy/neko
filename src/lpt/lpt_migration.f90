@@ -118,6 +118,11 @@ module lpt_migrate
      !> Compacted 1-based indices from the second element on (masked-copy
      !! convention) and the device counters (5 integers).
      type(c_ptr) :: idx_d = C_NULL_PTR, counts_d = C_NULL_PTR
+     !> Newton iteration statistics (device-controlled iteration):
+     !! [sum, max] of the per-particle iteration counts (2 integers).
+     type(c_ptr) :: iter_stats_d = C_NULL_PTR
+     !> Host copy of the statistics of the last location: sum and max.
+     integer :: iter_sum = 0, iter_max = 0
      type(c_ptr) :: temp_d = C_NULL_PTR
      integer(c_size_t) :: temp_bytes = 0
      !> Host staging of the failed subset (capacity cap_f)
@@ -914,6 +919,7 @@ contains
     call device_alloc(this%failed_d, int(cap, c_size_t) * ib)
     call device_alloc(this%idx_d, int(cap + 1, c_size_t) * ib)
     call device_alloc(this%counts_d, 5_c_size_t * ib)
+    call device_alloc(this%iter_stats_d, 2_c_size_t * ib)
     this%temp_bytes = max(lpt_locate_select_bytes(cap), 1_c_size_t)
     call device_alloc(this%temp_d, this%temp_bytes)
     if (allocated(this%idx_h)) deallocate(this%idx_h)
@@ -969,6 +975,7 @@ contains
     if (c_associated(this%failed_d)) call device_free(this%failed_d)
     if (c_associated(this%idx_d)) call device_free(this%idx_d)
     if (c_associated(this%counts_d)) call device_free(this%counts_d)
+    if (c_associated(this%iter_stats_d)) call device_free(this%iter_stats_d)
     if (c_associated(this%temp_d)) call device_free(this%temp_d)
     this%temp_bytes = 0
   end subroutine free_ptrs
@@ -1012,7 +1019,7 @@ contains
     integer, intent(out) :: pe_counts(6)
     integer, intent(out) :: sweeps
     logical, intent(out) :: finalized
-    integer :: cnt(5)
+    integer :: cnt(5), stats(2)
     integer :: n, m, k, n_acc, n_unres, n_solves, ierr, u_glob(1)
     logical :: use_cache
     real(kind=dp) :: lim_pad, lim, tol
@@ -1042,18 +1049,22 @@ contains
       ! 1. Cache preparation and previous-element Newton iteration
       call profiler_start_region('LPT_cache_prep')
       cnt = 0
+      stats = 0
       call device_memcpy(cnt, dws%counts_d, 5, HOST_TO_DEVICE, .false.)
+      call device_memcpy(stats, dws%iter_stats_d, 2, HOST_TO_DEVICE, .false.)
       call lpt_locate_prepare(dws%el_d, dws%rst_d, dws%attempt_d, gi%nelv, &
            lim_pad, use_cache, n, dws%counts_d)
       call profiler_end_region('LPT_cache_prep')
       tp = MPI_Wtime()
       call profiler_start_region('LPT_prev_el_newton')
       if (use_cache .and. n .gt. 0) then
+         ! Device-controlled iteration (G2) where available; per-particle
+         ! iteration statistics are accumulated on the device and read back
+         ! with the counters below (no extra synchronisation).
          call gi%rst_finder%find_from_guess_device(dws%rst_d, x%x_d, &
               y%x_d, z%x_d, dws%el_d, n, dws%resx_d, dws%resy_d, &
-              dws%resz_d)
+              dws%resz_d, looped = .true., iter_stats_d = dws%iter_stats_d)
          sweeps = gi%rst_finder%n_sweeps
-         this%max_sweeps = max(this%max_sweeps, sweeps)
       end if
       call profiler_end_region('LPT_prev_el_newton')
       t1 = MPI_Wtime()
@@ -1065,8 +1076,18 @@ contains
            lim, tol, 1.0e-12_dp, n, dws%counts_d)
       call lpt_locate_select(dws%temp_d, dws%temp_bytes, dws%failed_d, &
            dws%idx_d, n, dws%counts_d)
+      call device_memcpy(stats, dws%iter_stats_d, 2, DEVICE_TO_HOST, .false.)
       call device_memcpy(cnt, dws%counts_d, 5, DEVICE_TO_HOST, .true.)
       if (n .eq. 0) cnt = 0
+      if (n .eq. 0) stats = 0
+      if (sweeps .eq. -2) then
+         ! Device-controlled iteration: the largest per-particle iteration
+         ! count equals the sweep count of the host-controlled iteration
+         sweeps = stats(2)
+      end if
+      dws%iter_sum = stats(1)
+      dws%iter_max = stats(2)
+      if (sweeps .ge. 0) this%max_sweeps = max(this%max_sweeps, sweeps)
       m = cnt(4)
       call profiler_end_region('LPT_validate_compact')
       t2 = MPI_Wtime()
@@ -1204,6 +1225,11 @@ contains
       !   (completed during the next device work, e.g. the evaluation) or the
       !   host global fallback.
       this%t_dev = [tp - t0, t1 - tp, t2 - t1, t3 - t2, t5 - t3]
+      write(log_buf, '(A,I0,A,F6.2,A,I0)') &
+           'LPT previous-element Newton (rank 0): solves ', cnt(1), &
+           ', mean iterations ', real(stats(1), dp) / &
+           real(max(1, cnt(1)), dp), ', max iterations ', stats(2)
+      call neko_log%message(log_buf)
       write(log_buf, '(A,I0,A,I0,A,I0,A,I0,A,I0,A,I0)') &
            'LPT device location (rank 0): failed ', m, ', accepted by ' // &
            'element search ', n_acc, ', unresolved (all ranks) ', &

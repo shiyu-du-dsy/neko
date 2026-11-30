@@ -38,7 +38,16 @@ module device_local_interpolation
   private
 
   public :: device_find_rst_legendre, device_compute_weights, &
-       device_compute_weights_3arrays
+       device_compute_weights_3arrays, device_find_rst_legendre_loop
+
+  !> Native device-controlled Newton iteration (opt-in, see
+  !! device_find_rst_legendre_loop); other backends use the
+  !! host-controlled iteration.
+#ifdef HAVE_CUDA
+  logical, public, parameter :: DEVICE_FIND_RST_LOOP_NATIVE = .true.
+#else
+  logical, public, parameter :: DEVICE_FIND_RST_LOOP_NATIVE = .false.
+#endif
 
 #if defined(HAVE_CUDA) || defined(HAVE_HIP) || defined(HAVE_OPENCL) || defined(HAVE_METAL)
   interface
@@ -118,6 +127,17 @@ module device_local_interpolation
        integer(c_int) :: lx, n_pt
        real(c_rp) :: tol
      end subroutine cuda_find_rst_legendre
+
+     subroutine cuda_find_rst_legendre_loop(rst, pt_x, pt_y, pt_z, &
+          x_hat, y_hat, z_hat, resx, resy, resz, lx, el_ids, n_pt, tol, &
+          max_iter, iter_stats) bind(c, name='cuda_find_rst_legendre_loop')
+       use, intrinsic :: iso_c_binding, only : c_ptr, c_int
+       use num_types, only : c_rp
+       type(c_ptr), value :: rst, pt_x, pt_y, pt_z, x_hat, y_hat, z_hat
+       type(c_ptr), value :: resx, resy, resz, el_ids, iter_stats
+       integer(c_int), value :: lx, n_pt, max_iter
+       real(c_rp), value :: tol
+     end subroutine cuda_find_rst_legendre_loop
   end interface
 #elif HAVE_OPENCL
   interface
@@ -223,5 +243,30 @@ contains
 #endif
 
   end subroutine device_find_rst_legendre
+
+  !> Device-controlled Newton iteration: the step of device_find_rst_legendre
+  !! repeated inside one kernel launch until each point has converged,
+  !! diverged or reached max_iter (no per-sweep reduction or host
+  !! synchronisation). iter_stats_d (may be C_NULL_PTR): device integers
+  !! [sum of iterations, maximum iterations], accumulated atomically.
+  !! Only available where DEVICE_FIND_RST_LOOP_NATIVE is true.
+  subroutine device_find_rst_legendre_loop(rst_d, pt_x_d, pt_y_d, pt_z_d, &
+       x_hat_d, y_hat_d, z_hat_d, resx_d, resy_d, resz_d, lx, el_ids_d, &
+       n_pts, tol, max_iter, iter_stats_d)
+    type(c_ptr) :: rst_d, pt_x_d, pt_y_d, pt_z_d
+    type(c_ptr) :: x_hat_d, y_hat_d, z_hat_d
+    type(c_ptr) :: resx_d, resy_d, resz_d
+    type(c_ptr) :: el_ids_d, iter_stats_d
+    integer :: lx, n_pts, max_iter
+    real(kind=c_rp) :: tol
+
+#ifdef HAVE_CUDA
+    call cuda_find_rst_legendre_loop(rst_d, pt_x_d, pt_y_d, pt_z_d, &
+         x_hat_d, y_hat_d, z_hat_d, resx_d, resy_d, resz_d, lx, el_ids_d, &
+         n_pts, tol, max_iter, iter_stats_d)
+#else
+    call neko_error('Device-controlled Newton iteration not available')
+#endif
+  end subroutine device_find_rst_legendre_loop
 
 end module device_local_interpolation
