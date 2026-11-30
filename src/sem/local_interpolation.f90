@@ -50,6 +50,7 @@ module local_interpolation
   use math, only : matinv3, matinv39
   use device_math, only : device_rzero
   use neko_config, only : NEKO_BCKND_DEVICE
+  use mpi_f08, only : MPI_Wtime
   use, intrinsic :: iso_c_binding
   implicit none
   private
@@ -71,6 +72,24 @@ module local_interpolation
      type(c_ptr) :: weights_r_d = c_null_ptr
      type(c_ptr) :: weights_s_d = c_null_ptr
      type(c_ptr) :: weights_t_d = c_null_ptr
+     !> Persistent storage used by refresh (0 when the weights were set up
+     !! by init): number of points the weight buffers can hold, and the
+     !! lx they were allocated for.
+     integer :: capacity = 0
+     integer :: capacity_lx = 0
+     !> Persistent device workspace for the interleaved rst coordinates
+     !! (refresh only) and its capacity in points.
+     type(c_ptr) :: rst_ws_d = c_null_ptr
+     integer :: rst_ws_capacity = 0
+     !> Diagnostics of refresh: number of (re)allocations of the weight
+     !! buffers and of the rst workspace, and rank-local times (s) of the
+     !! last refresh (allocation, rst transfer, weight computation; device
+     !! operations are asynchronous, so these are launch times).
+     integer :: n_weight_allocs = 0
+     integer :: n_rst_allocs = 0
+     real(kind=xp) :: t_alloc = 0.0_xp
+     real(kind=xp) :: t_h2d = 0.0_xp
+     real(kind=xp) :: t_compute = 0.0_xp
    contains
      !> Constructor.
      procedure, pass(this) :: init_3arrays => local_interpolator_init_3arrays
@@ -90,6 +109,14 @@ module local_interpolation
      procedure, pass(this) :: compute_weights_device => &
           local_interpolator_compute_weights_device
      generic :: init => init_3arrays, init_1array, init_device
+     !> Recompute the weights for new rst coordinates, reusing the weight
+     !! buffers (capacity based) instead of reallocating them. Explicitly
+     !! invoked alternative to init for repeated updates (e.g. particles).
+     procedure, pass(this) :: refresh => local_interpolator_refresh
+     !> As refresh, with the rst coordinates already on the device
+     !! (device backends, lx <= 16): no host staging, no rst workspace.
+     procedure, pass(this) :: refresh_device => &
+          local_interpolator_refresh_device
 
   end type local_interpolator_t
 
@@ -200,13 +227,24 @@ contains
 
   subroutine local_interpolator_allocate_host_weights(this)
     class(local_interpolator_t), intent(inout) :: this
+    integer :: n
 
+    ! capacity is 0 unless the weights are managed by refresh
+    n = max(this%n_points, this%capacity)
+    ! A copy left from a previous refresh may be too small or have a
+    ! different lx (never the case after init, which frees everything).
+    if (allocated(this%weights_r)) then
+       if (size(this%weights_r, 1) .ne. this%Xh%lx .or. &
+            size(this%weights_r, 2) .lt. this%n_points) then
+          deallocate(this%weights_r, this%weights_s, this%weights_t)
+       end if
+    end if
     if (.not. allocated(this%weights_r)) &
-         allocate(this%weights_r(this%Xh%lx, this%n_points))
+         allocate(this%weights_r(this%Xh%lx, n))
     if (.not. allocated(this%weights_s)) &
-         allocate(this%weights_s(this%Xh%ly, this%n_points))
+         allocate(this%weights_s(this%Xh%ly, n))
     if (.not. allocated(this%weights_t)) &
-         allocate(this%weights_t(this%Xh%lz, this%n_points))
+         allocate(this%weights_t(this%Xh%lz, n))
   end subroutine local_interpolator_allocate_host_weights
 
 
@@ -222,7 +260,148 @@ contains
     if (allocated(this%weights_r)) deallocate(this%weights_r)
     if (allocated(this%weights_s)) deallocate(this%weights_s)
     if (allocated(this%weights_t)) deallocate(this%weights_t)
+    if (c_associated(this%rst_ws_d)) call device_free(this%rst_ws_d)
+    this%capacity = 0
+    this%capacity_lx = 0
+    this%rst_ws_capacity = 0
   end subroutine local_interpolator_free
+
+  !> Recompute the interpolation weights for new rst coordinates, keeping
+  !! the weight buffers (and, on device backends, an rst workspace) between
+  !! calls. The buffers grow (with 25 % headroom) only when n_points exceeds
+  !! their capacity or the space changes; they never shrink. The weights of
+  !! the n_points active points are always recomputed with the same kernels
+  !! as init, so evaluation results are identical to init.
+  !! @param Xh Function space.
+  !! @param rst Interleaved r,s,t coordinates (host), (3, n_points).
+  !! @param n_points Number of points (may be zero).
+  subroutine local_interpolator_refresh(this, Xh, rst, n_points)
+    class(local_interpolator_t), intent(inout), target :: this
+    type(space_t), intent(in), target :: Xh
+    integer, intent(in) :: n_points
+    real(kind=rp), intent(in), target :: rst(3, n_points)
+    real(kind=rp), allocatable :: r(:), s(:), t(:)
+    real(kind=xp) :: t0, t1, t2
+    integer :: i
+    type(c_ptr) :: rst_h
+    logical :: on_device
+
+    t0 = MPI_Wtime()
+    on_device = NEKO_BCKND_DEVICE .eq. 1 .and. Xh%lx .le. 16
+    call local_interpolator_reserve(this, Xh, n_points)
+    if (on_device .and. n_points .gt. 0 .and. &
+         n_points .gt. this%rst_ws_capacity) then
+       if (c_associated(this%rst_ws_d)) call device_free(this%rst_ws_d)
+       this%rst_ws_capacity = this%capacity
+       call device_alloc(this%rst_ws_d, 3_c_size_t * &
+            int(this%rst_ws_capacity, c_size_t) * c_sizeof(0.0_rp))
+       this%n_rst_allocs = this%n_rst_allocs + 1
+    end if
+    t1 = MPI_Wtime()
+    this%t_alloc = t1 - t0
+    t2 = t1
+    this%t_h2d = 0.0_xp
+    this%t_compute = 0.0_xp
+    if (n_points .eq. 0) return
+
+    if (on_device) then
+       ! Same weight kernel as init_1array/init_device, on the active points
+       rst_h = c_loc(rst)
+       call device_memcpy(rst_h, this%rst_ws_d, &
+            3_c_size_t * int(n_points, c_size_t) * c_sizeof(rst(1,1)), &
+            HOST_TO_DEVICE, .false.)
+       t2 = MPI_Wtime()
+       call device_compute_weights(this%rst_ws_d, this%Xh%zg_d, &
+            this%weights_r_d, this%weights_s_d, this%weights_t_d, &
+            this%Xh%lx, n_points)
+    else
+       ! Same host computation as init_3arrays (copied to the device for
+       ! device backends with lx > 16, as compute_weights does)
+       allocate(r(n_points), s(n_points), t(n_points))
+       do i = 1, n_points
+          r(i) = rst(1,i)
+          s(i) = rst(2,i)
+          t(i) = rst(3,i)
+       end do
+       call local_interpolator_allocate_host_weights(this)
+       call local_interpolator_compute_weights_cpu(this, r, s, t)
+       if (NEKO_BCKND_DEVICE .eq. 1) then
+          call device_memcpy(this%weights_r, this%weights_r_d, &
+               this%Xh%lx*n_points, HOST_TO_DEVICE, sync = .false.)
+          call device_memcpy(this%weights_s, this%weights_s_d, &
+               this%Xh%lx*n_points, HOST_TO_DEVICE, sync = .false.)
+          call device_memcpy(this%weights_t, this%weights_t_d, &
+               this%Xh%lx*n_points, HOST_TO_DEVICE, sync = .true.)
+       end if
+       deallocate(r, s, t)
+       t2 = MPI_Wtime()
+    end if
+    this%t_h2d = t2 - t1
+    this%t_compute = MPI_Wtime() - t2
+  end subroutine local_interpolator_refresh
+
+  !> Recompute the weights from device-resident interleaved rst coordinates
+  !! rst_d (3, n_points), reusing the weight buffers as refresh does.
+  !! Device backends with lx <= 16 only (the weight kernel's limit).
+  subroutine local_interpolator_refresh_device(this, Xh, rst_d, n_points)
+    class(local_interpolator_t), intent(inout), target :: this
+    type(space_t), intent(in), target :: Xh
+    type(c_ptr), intent(in) :: rst_d
+    integer, intent(in) :: n_points
+    real(kind=xp) :: t0, t1
+
+    if (NEKO_BCKND_DEVICE .ne. 1 .or. Xh%lx .gt. 16) &
+         call neko_error('refresh_device requires a device backend and lx <= 16')
+    t0 = MPI_Wtime()
+    call local_interpolator_reserve(this, Xh, n_points)
+    t1 = MPI_Wtime()
+    this%t_alloc = t1 - t0
+    this%t_h2d = 0.0_xp
+    this%t_compute = 0.0_xp
+    if (n_points .eq. 0) return
+    if (.not. c_associated(rst_d)) &
+         call neko_error('refresh_device requires a valid rst_d')
+    call device_compute_weights(rst_d, this%Xh%zg_d, &
+         this%weights_r_d, this%weights_s_d, this%weights_t_d, &
+         this%Xh%lx, n_points)
+    this%t_compute = MPI_Wtime() - t1
+  end subroutine local_interpolator_refresh_device
+
+  !> Make the weight buffers hold n_points for the space Xh (capacity based:
+  !! reallocate with 25 % headroom only if needed or if the space changed;
+  !! never shrink) and set the active number of points.
+  subroutine local_interpolator_reserve(this, Xh, n_points)
+    class(local_interpolator_t), intent(inout), target :: this
+    type(space_t), intent(in), target :: Xh
+    integer, intent(in) :: n_points
+    integer :: cap
+    integer(c_size_t) :: nb
+
+    if ((Xh%t .ne. GL) .and. (Xh%t .ne. GLL)) then
+       call neko_error('Unsupported interpolation')
+    end if
+    ! Storage set up by init (capacity = 0), for another space, or too
+    ! small: reallocate. free() also releases the rst workspace.
+    if (this%capacity .eq. 0 .or. this%capacity_lx .ne. Xh%lx .or. &
+         .not. associated(this%Xh, Xh) .or. n_points .gt. this%capacity) then
+       cap = max(n_points + n_points / 4, 1)
+       call this%free()
+       this%Xh => Xh
+       if (NEKO_BCKND_DEVICE .eq. 1) then
+          nb = int(Xh%lx, c_size_t) * int(cap, c_size_t) * c_sizeof(0.0_rp)
+          call device_alloc(this%weights_r_d, nb)
+          call device_alloc(this%weights_s_d, nb)
+          call device_alloc(this%weights_t_d, nb)
+       end if
+       this%capacity = cap
+       this%capacity_lx = Xh%lx
+       this%n_weight_allocs = this%n_weight_allocs + 1
+    end if
+    this%Xh => Xh
+    this%n_points = n_points
+    if (NEKO_BCKND_DEVICE .ne. 1) &
+         call local_interpolator_allocate_host_weights(this)
+  end subroutine local_interpolator_reserve
 
   !> Computes interpolation weights \f$ w_r, w_s, w_t \f$ for a
   !! list of points.

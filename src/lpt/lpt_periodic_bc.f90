@@ -132,7 +132,7 @@ contains
   !! @param n Number of local particles.
   subroutine lpt_periodic_bc_wrap(this, x, y, z, n, u, v, w, u_lag, v_lag, &
        w_lag, u_laglag, v_laglag, w_laglag, acc_xlag, acc_ylag, acc_zlag, &
-       acc_xlaglag, acc_ylaglag, acc_zlaglag)
+       acc_xlaglag, acc_ylaglag, acc_zlaglag, sync_host)
     class(lpt_periodic_bc_t), intent(inout) :: this
     type(vector_t), intent(inout) :: x, y, z
     integer, intent(in) :: n
@@ -143,14 +143,21 @@ contains
     type(vector_t), intent(inout), optional :: acc_xlaglag
     type(vector_t), intent(inout), optional :: acc_ylaglag
     type(vector_t), intent(inout), optional :: acc_zlaglag
+    !> Optional (default true): on device backends, copy the wrapped
+    !! coordinates to the host afterwards. A caller that locates the
+    !! particles from the device data (LPT device pipeline) passes false.
+    logical, intent(in), optional :: sync_host
+    logical :: sync
 
+    sync = .true.
+    if (present(sync_host)) sync = sync_host
     if (n .eq. 0) return
     if (.not. this%periodic_enabled .and. &
          .not. this%rotational_periodic_enabled) then
        ! Nothing to wrap, but the point location that follows reads the
        ! host coordinates: refresh them from the device (as the periodic
        ! path does below).
-       if (NEKO_BCKND_DEVICE .eq. 1) then
+       if (NEKO_BCKND_DEVICE .eq. 1 .and. sync) then
           call lpt_periodic_bc_sync_from_device(x, y, z)
        end if
        return
@@ -182,7 +189,7 @@ contains
        ! Only the coordinates are needed on the host (point location). The
        ! particle migration works on the device data, and output and
        ! checkpointing synchronise the host themselves.
-       call lpt_periodic_bc_sync_from_device(x, y, z)
+       if (sync) call lpt_periodic_bc_sync_from_device(x, y, z)
        return
     end if
 

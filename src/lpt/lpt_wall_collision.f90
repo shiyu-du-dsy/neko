@@ -94,6 +94,7 @@ contains
     type(matrix_t) :: rst_old
     integer, allocatable :: el_list(:)
     type(c_ptr) :: el_list_d
+    type(c_ptr) :: loc_el_d, loc_rst_d
     integer :: i
     integer :: n
 
@@ -119,6 +120,26 @@ contains
       if (n .eq. 0) return
 
       el_list_d = C_NULL_PTR
+
+      ! LPT device location pipeline: the start-of-step locations are
+      ! device-resident (read-only for the collision kernel), no staging.
+      if (NEKO_BCKND_DEVICE .eq. 1) then
+         if (this%migration%device_locations(n, loc_el_d, loc_rst_d)) then
+            call lpt_wall_collide_device(this%wall_geom, loc_el_d, &
+                 loc_rst_d, x_old, y_old, z_old, x, y, z, d, u, v, w, &
+                 u_lag, v_lag, w_lag, u_laglag, v_laglag, w_laglag, &
+                 acc_xlag, acc_ylag, acc_zlag, acc_xlaglag, acc_ylaglag, &
+                 acc_zlaglag, u_old, v_old, w_old, acc_x, acc_y, acc_z, &
+                 LPT_WALL_RESTITUTION, lag_len, n)
+            call device_sync()
+            call lpt_report_wall_diagnostics(this%wall_geom)
+            call lpt_wall_collision_sync_from_device(x, y, z, u, v, w, &
+                 u_lag, v_lag, w_lag, u_laglag, v_laglag, w_laglag, &
+                 acc_xlag, acc_ylag, acc_zlag, acc_xlaglag, acc_ylaglag, &
+                 acc_zlaglag, u_old, v_old, w_old, acc_x, acc_y, acc_z)
+            return
+         end if
+      end if
 
       allocate(el_list(n))
 

@@ -44,7 +44,7 @@ module global_interpolation
   use utils, only : neko_error
   use local_interpolation, only : local_interpolator_t
   use device, only : device_free, device_map, device_memcpy, &
-       device_unmap, HOST_TO_DEVICE, DEVICE_TO_HOST, &
+       device_unmap, HOST_TO_DEVICE, DEVICE_TO_HOST, DEVICE_TO_DEVICE, &
        device_get_ptr
   use aabb_pe_finder, only : aabb_pe_finder_t
   use aabb_el_finder, only : aabb_el_finder_t
@@ -66,7 +66,8 @@ module global_interpolation
   use math, only : copy, NEKO_EPS
   use mask, only : mask_t
   use structs, only : array_ptr_t
-  use, intrinsic :: iso_c_binding, only : c_ptr, C_NULL_PTR, c_associated
+  use, intrinsic :: iso_c_binding, only : c_ptr, C_NULL_PTR, c_associated, &
+       c_size_t, c_sizeof
   implicit none
   private
 
@@ -133,6 +134,10 @@ module global_interpolation
      !> If all points are local on this PE.
      !> Turns true if points are redistributed to their respective owners
      logical :: all_points_local = .false.
+     !> Set by set_local_locations_device (LPT opt-in): the rank maps hold
+     !! the identity (all points owned here, input order). Reset by every
+     !! other point search.
+     logical :: lpt_identity_maps = .false.
      !> Check point validity after finding rst coordinates. Defaults to true
      !! (behaviour of the non-JSON constructors, as before the option).
      logical :: check_after_rst = .true.
@@ -220,6 +225,10 @@ module global_interpolation
      !! e.g. for previous-element-first particle location.
      procedure, pass(this) :: find_points_in_elements => &
           global_interpolation_find_in_elements
+     !> LPT opt-in finalization from device-resident locations (all points
+     !! owned by this rank, in input order); see the routine.
+     procedure, pass(this) :: set_local_locations_device => &
+          global_interpolation_set_local_locations_device
      generic :: find_points => find_points_xyz, find_points_coords, &
           find_points_coords1d
      !> Evaluate the value of the field in each point.
@@ -592,6 +601,7 @@ contains
 
     this%n_points_local = 0
     this%all_points_local = .false.
+    this%lpt_identity_maps = .false.
 
     if (allocated(this%xyz_local)) deallocate(this%xyz_local)
     if (allocated(this%rst_local)) deallocate(this%rst_local)
@@ -1015,17 +1025,23 @@ contains
   !! @param all_local If true, all points are owned by this rank in their
   !! original order: the evaluation communicator and the global work array
   !! are not set up, and all_points_local is set.
-  subroutine global_interpolation_finalize_points(this, all_local)
+  subroutine global_interpolation_finalize_points(this, all_local, persistent)
     class(global_interpolation_t), target, intent(inout) :: this
     logical, intent(in) :: all_local
+    !> Optional (LPT entry points only): keep the interpolation weight
+    !! buffers between calls (local_interpolator_t%refresh) instead of
+    !! reallocating them. The all_local branch is only used by LPT and
+    !! always does so.
+    logical, intent(in), optional :: persistent
     integer :: i, j
     integer, contiguous, pointer :: point_ids(:)
     type(stack_i4_t) :: send_pe, recv_pe
 
     if (all_local) then
        this%all_points_local = .true.
-       call this%temp_local%init(this%n_points_local)
-       call this%local_interp%init(this%Xh, this%rst_local, &
+       if (this%temp_local%size() .ne. this%n_points_local) &
+            call this%temp_local%init(this%n_points_local)
+       call this%local_interp%refresh(this%Xh, this%rst_local, &
             this%n_points_local)
        ! el_owner0_d is not used by the evaluation when all points are
        ! local (el_owner0 == el_owner0_local), so it is not copied here.
@@ -1068,8 +1084,18 @@ contains
     call this%temp%init(this%n_points)
 
     !Initialize interpolator for local interpolation
-    call this%local_interp%init(this%Xh, this%rst_local, &
-         this%n_points_local)
+    if (present(persistent)) then
+       if (persistent) then
+          call this%local_interp%refresh(this%Xh, this%rst_local, &
+               this%n_points_local)
+       else
+          call this%local_interp%init(this%Xh, this%rst_local, &
+               this%n_points_local)
+       end if
+    else
+       call this%local_interp%init(this%Xh, this%rst_local, &
+            this%n_points_local)
+    end if
 
 
     if (NEKO_BCKND_DEVICE .eq. 1) then
@@ -1486,6 +1512,80 @@ contains
     end do
   end subroutine global_interpolation_find_in_elements
 
+  !> LPT opt-in finalization: all n points are owned by this rank in their
+  !! input order, and their final local elements (0-based) and reference
+  !! coordinates are device-resident (el_d, rst_d (3, n)). Sets up the state
+  !! used by the evaluation (all_points_local) without rebuilding it:
+  !! identity rank maps (rebuilt only when they are not the identity for n
+  !! points already), a persistently mapped el_owner0_local whose device copy
+  !! receives el_d (device-to-device), and the interpolation weights
+  !! recomputed from rst_d in persistent buffers (local_interpolator_t%
+  !! refresh_device). No collective communication.
+  !! @note The host copies of the point data (xyz, rst, el_owner0, pe_owner,
+  !! xyz_local, rst_local and the host values of el_owner0_local) are not
+  !! updated: the device data are authoritative. The validity check
+  !! (check_after_rst) is not repeated, the locations having been validated
+  !! by the caller. Any other point search resets this state.
+  !! @param n Number of points (may be zero).
+  !! @param el_d Device array of the local elements, n integers.
+  !! @param rst_d Device array of the reference coordinates, 3*n reals.
+  subroutine global_interpolation_set_local_locations_device(this, n, el_d, &
+       rst_d)
+    class(global_interpolation_t), target, intent(inout) :: this
+    integer, intent(in) :: n
+    type(c_ptr), intent(inout) :: el_d
+    type(c_ptr), intent(in) :: rst_d
+    integer :: i, me, cap
+
+    if (NEKO_BCKND_DEVICE .ne. 1) &
+         call neko_error('set_local_locations_device requires a device backend')
+    me = this%pe_rank
+    this%n_points = n
+    this%n_points_local = n
+    this%all_points_local = .true.
+
+    ! Identity rank maps (only rebuilt when needed)
+    if (.not. this%lpt_identity_maps .or. &
+         this%points_at_pe(me)%size() .ne. n) then
+       do i = 0, this%pe_size - 1
+          call this%points_at_pe(i)%clear()
+       end do
+       call this%points_at_pe(me)%push_array([(i, i = 1, n)])
+       this%n_points_pe = 0
+       this%n_points_pe(me) = n
+       this%n_points_pe_local = this%n_points_pe
+       this%n_points_offset_pe(0) = 0
+       do i = 1, this%pe_size - 1
+          this%n_points_offset_pe(i) = this%n_points_offset_pe(i-1) + &
+               this%n_points_pe(i-1)
+       end do
+       this%n_points_offset_pe_local = this%n_points_offset_pe
+       this%lpt_identity_maps = .true.
+    end if
+
+    ! Element indices for the evaluation (persistently mapped, capacity
+    ! based; filled on the device)
+    if (allocated(this%el_owner0_local)) then
+       if (size(this%el_owner0_local) .lt. max(n, 1)) then
+          call device_unmap(this%el_owner0_local, this%el_owner0_local_d)
+          deallocate(this%el_owner0_local)
+       end if
+    end if
+    if (.not. allocated(this%el_owner0_local)) then
+       cap = max(n + n / 4, 1)
+       allocate(this%el_owner0_local(cap))
+       this%el_owner0_local = 0
+       call device_map(this%el_owner0_local, this%el_owner0_local_d, cap)
+    end if
+    if (n .gt. 0) then
+       call device_memcpy(this%el_owner0_local_d, el_d, &
+            int(n, c_size_t) * c_sizeof(n), DEVICE_TO_DEVICE, .false.)
+    end if
+
+    ! Interpolation weights from the device reference coordinates
+    call this%local_interp%refresh_device(this%Xh, rst_d, n)
+  end subroutine global_interpolation_set_local_locations_device
+
   !> Release the point-search workspaces (find_local_points candidate
   !! arrays, element finder and Newton work arrays).
   subroutine global_interpolation_release_ws(this)
@@ -1787,7 +1887,8 @@ contains
        end do
        deallocate(xyz_sub, rst_sub, pe_sub, el_sub)
        call global_interpolation_redist_owned(this)
-       call global_interpolation_finalize_points(this, .false.)
+       call global_interpolation_finalize_points(this, .false., &
+            persistent = .true.)
     end if
     deallocate(unres_idx)
     t3 = MPI_Wtime()

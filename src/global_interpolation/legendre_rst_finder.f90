@@ -72,6 +72,10 @@ module legendre_rst_finder
      !! supplied by the caller (warm start) instead of rst = 0.
      procedure, pass(this) :: find_from_guess => &
           legendre_rst_finder_find_from_guess
+     !> Device-pointer variant of find_from_guess (device backends only):
+     !! all arrays are device-resident and supplied by the caller.
+     procedure, pass(this) :: find_from_guess_device => &
+          legendre_rst_finder_find_from_guess_device
      !> Release the persistent Newton work array.
      procedure, pass(this) :: free_workspace => &
           legendre_rst_finder_free_workspace
@@ -219,6 +223,26 @@ contains
          el_cands, n_point_cand, resx, resy, resz, use_fused)
 
   end subroutine legendre_rst_finder_find_from_guess
+
+  !> Warm-started Newton iteration on device-resident data: rst_d (3, n)
+  !! holds the initial guesses and receives the results; x_d, y_d, z_d are
+  !! the point coordinates, el_d the (0-based) elements to search in and
+  !! resx_d, resy_d, resz_d receive the residuals. Same kernel, convergence
+  !! criterion, tolerance and iteration limit as find.
+  subroutine legendre_rst_finder_find_from_guess_device(this, rst_d, x_d, &
+       y_d, z_d, el_d, n, resx_d, resy_d, resz_d)
+    class(legendre_rst_finder_t), intent(inout) :: this
+    type(c_ptr), intent(inout) :: rst_d
+    type(c_ptr), intent(in) :: x_d, y_d, z_d, el_d
+    type(c_ptr), intent(inout) :: resx_d, resy_d, resz_d
+    integer, intent(in) :: n
+
+    if (NEKO_BCKND_DEVICE .ne. 1) &
+         call neko_error('find_from_guess_device requires a device backend')
+    if (n .lt. 1) return
+    call find_rst_legendre_device(this, rst_d, x_d, y_d, z_d, el_d, n, &
+         resx_d, resy_d, resz_d)
+  end subroutine legendre_rst_finder_find_from_guess_device
 
   !> Backend dispatch of the Newton iteration; rst_local_cand holds the
   !! initial guesses on input.

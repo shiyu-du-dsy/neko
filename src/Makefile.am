@@ -409,6 +409,7 @@ neko_fortran_SOURCES = \
 	lpt/bcknd/cpu/lpt_periodic_bc_cpu.f90\
 	lpt/bcknd/cpu/lpt_wall_collision_cpu.f90\
 	lpt/bcknd/device/lpt_periodic_bc_device.F90\
+	lpt/bcknd/device/lpt_locate_device.F90\
 	lpt/bcknd/device/lpt_wall_collision_device.F90\
 	lpt/lpt_periodic_bc.f90\
 	lpt/lpt_output.f90\
@@ -686,6 +687,7 @@ libneko_la_SOURCES += \
 	global_interpolation/bcknd/device/cuda/cartesian_el_finder.cu\
 	filter/bcknd/device/cuda/mappings.cu\
 	lpt/bcknd/device/cuda/lpt_periodic_bc.cu\
+	lpt/bcknd/device/cuda/lpt_locate.cu\
 	lpt/bcknd/device/cuda/lpt_wall_collision.cu\
 	source_terms/bcknd/device/cuda/gradient_jump_penalty.cu\
 	les/bcknd/device/cuda/sigma_nut.cu\

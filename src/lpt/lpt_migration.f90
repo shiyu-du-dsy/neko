@@ -41,13 +41,17 @@ module lpt_migrate
        MPI_SUM, MPI_IN_PLACE, MPI_Wtime
   use vector, only : vector_t
   use device, only : HOST_TO_DEVICE, DEVICE_TO_HOST, device_map, &
-       device_unmap, device_memcpy, device_sync
+       device_unmap, device_memcpy, device_sync, device_alloc, device_free
   use device_math, only : device_masked_gather_copy_0, &
        device_masked_scatter_copy_0
+  use lpt_locate_device, only : LPT_LOCATE_DEVICE_NATIVE, &
+       lpt_locate_prepare, lpt_locate_validate, lpt_locate_select_bytes, &
+       lpt_locate_select, lpt_locate_scatter
   use neko_config, only : NEKO_BCKND_DEVICE
   use stack, only : stack_i4_t
   use logger, only : neko_log, LOG_SIZE
-  use, intrinsic :: iso_c_binding, only : c_ptr, C_NULL_PTR
+  use, intrinsic :: iso_c_binding, only : c_ptr, C_NULL_PTR, c_size_t, &
+       c_sizeof, c_associated, c_loc
   use scratch_registry, only : neko_scratch_registry
   use particles, only : particles_t
   use profiler, only : profiler_start_region, profiler_end_region
@@ -92,6 +96,44 @@ module lpt_migrate
      procedure, pass(this) :: free => plan_free
   end type lpt_migration_plan_t
 
+  !> Persistent device workspace of the LPT device location pipeline (G1d).
+  !! el_d / rst_d are the final device-resident locations (local element,
+  !! reference coordinates) of the particles in their current order. They
+  !! serve as the previous-element cache of the next step and are updated in
+  !! place by the next location (the Newton iteration runs on rst_d itself,
+  !! so the previous coordinates are consumed before being overwritten).
+  !! valid / n: the cache corresponds to the current particle order. It is
+  !! only written by the location and migration of the owner strategy, which
+  !! define that order; any other change of the particle set (initial
+  !! distribution, restart) invalidates it (invalidate_cache).
+  !! All buffers are capacity based (25 % headroom), never shrink and are
+  !! released by free.
+  type :: lpt_locate_ws_t
+     integer :: cap = 0, n = 0
+     logical :: valid = .false.
+     type(c_ptr) :: el_d = C_NULL_PTR, rst_d = C_NULL_PTR
+     type(c_ptr) :: resx_d = C_NULL_PTR, resy_d = C_NULL_PTR
+     type(c_ptr) :: resz_d = C_NULL_PTR
+     type(c_ptr) :: attempt_d = C_NULL_PTR, failed_d = C_NULL_PTR
+     !> Compacted 1-based indices from the second element on (masked-copy
+     !! convention) and the device counters (5 integers).
+     type(c_ptr) :: idx_d = C_NULL_PTR, counts_d = C_NULL_PTR
+     type(c_ptr) :: temp_d = C_NULL_PTR
+     integer(c_size_t) :: temp_bytes = 0
+     !> Host staging of the failed subset (capacity cap_f)
+     integer :: cap_f = 0
+     type(vector_t) :: st_x, st_y, st_z
+     integer, allocatable :: idx_h(:), idx_acc(:), el_acc(:)
+     real(kind=rp), allocatable :: rst_acc(:,:)
+     type(c_ptr) :: idx_acc_d = C_NULL_PTR, el_acc_d = C_NULL_PTR
+     type(c_ptr) :: rst_acc_d = C_NULL_PTR
+     integer :: n_allocs = 0
+   contains
+     procedure, pass(this) :: reserve => locate_ws_reserve
+     procedure, pass(this) :: reserve_fail => locate_ws_reserve_fail
+     procedure, pass(this) :: free => locate_ws_free
+  end type lpt_locate_ws_t
+
   type, public :: lpt_migrate_t
      integer :: lag_len = 0
      integer :: strategy = LPT_MIGRATE_TO_OWNER
@@ -113,6 +155,12 @@ module lpt_migrate
      !> Largest number of Newton sweeps of a previous-element solve so far
      !! (device backends; rank-local).
      integer :: max_sweeps = 0
+     !> Device location pipeline (G1d): used with local_first on device
+     !! backends with a native implementation, unless the environment
+     !! variable NEKO_LPT_HOST_LOCATE=1 selects the host-orchestrated path
+     !! (for comparisons).
+     logical :: use_device = .false.
+     type(lpt_locate_ws_t) :: dws
      !> Rank-local times of the last previous-element-first location:
      !! cache lookup, previous-element Newton, validation, element/global
      !! search, cache update.
@@ -129,6 +177,10 @@ module lpt_migrate
      procedure, private, pass(this) :: locate_prev_element_first
      procedure, private, pass(this) :: update_cache
      procedure, pass(this) :: invalidate_cache
+     procedure, private, pass(this) :: locate_device
+     procedure, private, pass(this) :: refill_device_cache
+     !> Device-resident final locations of the particles, if valid
+     procedure, pass(this) :: device_locations
   end type lpt_migrate_t
 
 contains
@@ -143,6 +195,8 @@ contains
     integer, intent(in) :: lag_len
     integer, intent(in), optional :: strategy
     logical, intent(in), optional :: local_first
+    character(len=16) :: env
+    integer :: env_len
 
     this%lag_len = lag_len
     this%strategy = LPT_MIGRATE_TO_OWNER
@@ -150,6 +204,12 @@ contains
     this%local_first = .true.
     if (present(local_first)) this%local_first = local_first
     this%max_sweeps = 0
+    this%use_device = .false.
+    if (NEKO_BCKND_DEVICE .eq. 1 .and. LPT_LOCATE_DEVICE_NATIVE) then
+       call get_environment_variable("NEKO_LPT_HOST_LOCATE", env, env_len)
+       this%use_device = .true.
+       if (env_len .gt. 0) this%use_device = env(1:1) .ne. '1'
+    end if
     call this%invalidate_cache()
   end subroutine lpt_migrate_init
 
@@ -160,6 +220,7 @@ contains
     if (allocated(this%cache_el)) deallocate(this%cache_el)
     if (allocated(this%cache_ids)) deallocate(this%cache_ids)
     if (allocated(this%cache_rst)) deallocate(this%cache_rst)
+    this%dws%valid = .false.
   end subroutine invalidate_cache
 
   !> Reset migration settings to defaults.
@@ -171,6 +232,7 @@ contains
     this%local_first = .true.
     this%max_sweeps = 0
     call this%invalidate_cache()
+    call this%dws%free()
   end subroutine lpt_migrate_free
 
   !> Build an even rank distribution from the root-rank particle count.
@@ -240,6 +302,7 @@ contains
     integer :: last_sweeps
     real(kind=dp) :: t0
     character(len=256) :: log_buf
+    logical :: dev, dev_final
 
     associate( &
          x => particles%x, y => particles%y, z => particles%z, &
@@ -255,14 +318,20 @@ contains
          acc_zlaglag => particles%acc_zlaglag, n => particles%n, &
          n_global => particles%n_global)
 
+      ! Device location pipeline: the particles are located from their
+      ! device coordinates, which therefore need not be copied to the host.
+      dev = this%use_device .and. this%local_first .and. &
+           this%strategy .eq. LPT_MIGRATE_TO_OWNER .and. &
+           global_interp%Xh%lx .le. 16
       if (inertia) then
          call periodic_bc%wrap(x, y, z, n, u, v, w, u_lag, &
               v_lag, w_lag, u_laglag, v_laglag, w_laglag, &
               acc_xlag, acc_ylag, acc_zlag, acc_xlaglag, &
-              acc_ylaglag, acc_zlaglag)
+              acc_ylaglag, acc_zlaglag, sync_host = .not. dev)
       else
          call periodic_bc%wrap(x, y, z, n, u, v, w, u_lag, &
-              v_lag, w_lag, u_laglag, v_laglag, w_laglag)
+              v_lag, w_lag, u_laglag, v_laglag, w_laglag, &
+              sync_host = .not. dev)
       end if
       if (this%strategy .eq. LPT_MIGRATE_NONE) then
          call global_interp%find_points(x%x, y%x, z%x, n)
@@ -277,13 +346,19 @@ contains
       call profiler_start_region('LPT_locate_particles')
       pe_counts = 0
       last_sweeps = -1
-      if (this%local_first) then
+      dev_final = .false.
+      if (.not. this%local_first) then
+         ! Original general-purpose global search
+         call global_interp%find_points(x%x, y%x, z%x, n)
+      else if (dev) then
+         ! Device pipeline (previous element, element search for the failed
+         ! subset, global search only if any rank needs it)
+         call this%locate_device(global_interp, particles, pe_counts, &
+              last_sweeps, dev_final)
+      else
+         ! Host-orchestrated previous-element path
          call this%locate_prev_element_first(global_interp, particles, &
               pe_counts, last_sweeps)
-      else if (this%local_first) then
-         call global_interp%find_points_local_first(x%x, y%x, z%x, n)
-      else
-         call global_interp%find_points(x%x, y%x, z%x, n)
       end if
       call profiler_end_region('LPT_locate_particles')
 
@@ -299,7 +374,12 @@ contains
       end do
 
       ! counts: n, retained, outgoing, incoming, lost (not found anywhere)
-      if (.not. migration_needed .and. &
+      if (dev_final) then
+         ! All particles located on this rank by the device pipeline: the
+         ! particle arrays, the evaluation data and the device cache are
+         ! already final.
+         counts = [n, n, 0, 0, 0]
+      else if (.not. migration_needed .and. &
            global_interp%n_points_local .eq. n) then
          ! Nothing enters or leaves this rank and the local point order is
          ! the input order: particle arrays are left untouched.
@@ -769,6 +849,11 @@ contains
     real(kind=dp) :: t0
 
     if (.not. this%local_first) return
+    if (this%use_device .and. gi%Xh%lx .le. 16) then
+       ! Device pipeline: the cache is the device location arrays
+       call this%refill_device_cache(gi, particles)
+       return
+    end if
     t0 = MPI_Wtime()
     call profiler_start_region('LPT_cache_update')
     n = particles%n
@@ -793,6 +878,346 @@ contains
     call profiler_end_region('LPT_cache_update')
     this%t_pe(5) = MPI_Wtime() - t0
   end subroutine update_cache
+
+  !> Grow the device location workspace to n particles (25 % headroom,
+  !! never shrinks). Reallocation invalidates the cache.
+  subroutine locate_ws_reserve(this, n)
+    class(lpt_locate_ws_t), intent(inout) :: this
+    integer, intent(in) :: n
+    integer :: cap
+    integer(c_size_t) :: ib, rb
+
+    if (n .le. this%cap .and. c_associated(this%counts_d)) return
+    cap = max(n + n / 4, 1)
+    call free_ptrs(this)
+    ib = c_sizeof(cap)
+    rb = c_sizeof(0.0_rp)
+    call device_alloc(this%el_d, int(cap, c_size_t) * ib)
+    call device_alloc(this%rst_d, 3_c_size_t * int(cap, c_size_t) * rb)
+    call device_alloc(this%resx_d, int(cap, c_size_t) * rb)
+    call device_alloc(this%resy_d, int(cap, c_size_t) * rb)
+    call device_alloc(this%resz_d, int(cap, c_size_t) * rb)
+    call device_alloc(this%attempt_d, int(cap, c_size_t) * ib)
+    call device_alloc(this%failed_d, int(cap, c_size_t) * ib)
+    call device_alloc(this%idx_d, int(cap + 1, c_size_t) * ib)
+    call device_alloc(this%counts_d, 5_c_size_t * ib)
+    this%temp_bytes = max(lpt_locate_select_bytes(cap), 1_c_size_t)
+    call device_alloc(this%temp_d, this%temp_bytes)
+    if (allocated(this%idx_h)) deallocate(this%idx_h)
+    allocate(this%idx_h(cap + 1))
+    this%cap = cap
+    this%valid = .false.
+    this%n_allocs = this%n_allocs + 1
+  end subroutine locate_ws_reserve
+
+  !> Grow the failed-subset staging to m particles (25 % headroom).
+  subroutine locate_ws_reserve_fail(this, m)
+    class(lpt_locate_ws_t), intent(inout) :: this
+    integer, intent(in) :: m
+    integer :: cap
+
+    if (m .le. this%cap_f) return
+    cap = max(m + m / 4, 1)
+    call free_fail(this)
+    call this%st_x%init(cap)
+    call this%st_y%init(cap)
+    call this%st_z%init(cap)
+    allocate(this%idx_acc(cap), this%el_acc(cap), this%rst_acc(3, cap))
+    call device_alloc(this%idx_acc_d, int(cap, c_size_t) * c_sizeof(cap))
+    call device_alloc(this%el_acc_d, int(cap, c_size_t) * c_sizeof(cap))
+    call device_alloc(this%rst_acc_d, 3_c_size_t * int(cap, c_size_t) * &
+         c_sizeof(0.0_rp))
+    this%cap_f = cap
+    this%n_allocs = this%n_allocs + 1
+  end subroutine locate_ws_reserve_fail
+
+  !> Release the device location workspace.
+  subroutine locate_ws_free(this)
+    class(lpt_locate_ws_t), intent(inout) :: this
+    call free_ptrs(this)
+    call free_fail(this)
+    if (allocated(this%idx_h)) deallocate(this%idx_h)
+    this%cap = 0
+    this%n = 0
+    this%valid = .false.
+  end subroutine locate_ws_free
+
+  subroutine free_ptrs(this)
+    type(lpt_locate_ws_t), intent(inout) :: this
+    if (NEKO_BCKND_DEVICE .ne. 1) return
+    ! Outstanding device work may still use the buffers
+    if (c_associated(this%counts_d)) call device_sync()
+    if (c_associated(this%el_d)) call device_free(this%el_d)
+    if (c_associated(this%rst_d)) call device_free(this%rst_d)
+    if (c_associated(this%resx_d)) call device_free(this%resx_d)
+    if (c_associated(this%resy_d)) call device_free(this%resy_d)
+    if (c_associated(this%resz_d)) call device_free(this%resz_d)
+    if (c_associated(this%attempt_d)) call device_free(this%attempt_d)
+    if (c_associated(this%failed_d)) call device_free(this%failed_d)
+    if (c_associated(this%idx_d)) call device_free(this%idx_d)
+    if (c_associated(this%counts_d)) call device_free(this%counts_d)
+    if (c_associated(this%temp_d)) call device_free(this%temp_d)
+    this%temp_bytes = 0
+  end subroutine free_ptrs
+
+  subroutine free_fail(this)
+    type(lpt_locate_ws_t), intent(inout) :: this
+    if (this%cap_f .gt. 0 .and. NEKO_BCKND_DEVICE .eq. 1) call device_sync()
+    call this%st_x%free()
+    call this%st_y%free()
+    call this%st_z%free()
+    if (allocated(this%idx_acc)) deallocate(this%idx_acc)
+    if (allocated(this%el_acc)) deallocate(this%el_acc)
+    if (allocated(this%rst_acc)) deallocate(this%rst_acc)
+    if (c_associated(this%idx_acc_d)) call device_free(this%idx_acc_d)
+    if (c_associated(this%el_acc_d)) call device_free(this%el_acc_d)
+    if (c_associated(this%rst_acc_d)) call device_free(this%rst_acc_d)
+    this%cap_f = 0
+  end subroutine free_fail
+
+  !> Device location pipeline (G1d), owner strategy with local_first.
+  !! 1. Previous element: the cached locations (el_d, rst_d) are prepared on
+  !!    the device and the Newton iteration runs on them in place, from the
+  !!    particles' device coordinates (warm start).
+  !! 2. The results are validated on the device (conservatively, see
+  !!    lpt_locate_validate) and the particles that are not located are
+  !!    compacted (stable). Only their count, indices and coordinates are
+  !!    copied to the host.
+  !! 3. The failed subset goes through the element search of the rank
+  !!    (find_local_points, Cartesian or AABB, host orchestrated); accepted
+  !!    results are merged into el_d / rst_d on the device.
+  !! 4. One collective decides whether any rank has particles that are not
+  !!    located locally. If not, the evaluation data are set up directly
+  !!    from el_d / rst_d (set_local_locations_device) and the cache is
+  !!    final. Otherwise this step uses the host path for all particles
+  !!    (global search, migration); the cache is refilled afterwards.
+  !! @param finalized True if the location is final (no migration).
+  subroutine locate_device(this, gi, particles, pe_counts, sweeps, finalized)
+    class(lpt_migrate_t), intent(inout) :: this
+    type(global_interpolation_t), intent(inout) :: gi
+    type(particles_t), intent(inout) :: particles
+    integer, intent(out) :: pe_counts(6)
+    integer, intent(out) :: sweeps
+    logical, intent(out) :: finalized
+    integer :: cnt(5)
+    integer :: n, m, k, i, n_acc, n_unres, n_solves, ierr, u_glob(1)
+    logical :: use_cache
+    real(kind=dp) :: lim_pad, lim, tol
+    real(kind=xp) :: thr
+    real(kind=rp), allocatable :: xyz_s(:,:), rst_s(:,:), res_s(:,:)
+    integer, allocatable :: el_s(:), unres(:)
+    logical, allocatable :: valid_s(:)
+    integer, allocatable :: el_h(:)
+    real(kind=rp), allocatable :: rst_h(:,:), res_h(:,:)
+    logical, allocatable :: known(:)
+    real(kind=dp) :: t0, t1, t2, t3, t4, t5, t6
+    character(len=256) :: log_buf
+
+    associate(dws => this%dws, x => particles%x, y => particles%y, &
+         z => particles%z)
+      n = particles%n
+      finalized = .false.
+      sweeps = -1
+      pe_counts = 0
+      t0 = MPI_Wtime()
+      call dws%reserve(n)
+      use_cache = dws%valid .and. dws%n .eq. n
+      tol = gi%tolerance
+      lim_pad = 1.0_dp + gi%padding
+      lim = 1.0_dp + tol
+
+      ! 1. Cache preparation and previous-element Newton iteration
+      call profiler_start_region('LPT_cache_prep')
+      cnt = 0
+      call device_memcpy(cnt, dws%counts_d, 5, HOST_TO_DEVICE, .false.)
+      call lpt_locate_prepare(dws%el_d, dws%rst_d, dws%attempt_d, gi%nelv, &
+           lim_pad, use_cache, n, dws%counts_d)
+      call profiler_end_region('LPT_cache_prep')
+      call profiler_start_region('LPT_prev_el_newton')
+      if (use_cache .and. n .gt. 0) then
+         call gi%rst_finder%find_from_guess_device(dws%rst_d, x%x_d, &
+              y%x_d, z%x_d, dws%el_d, n, dws%resx_d, dws%resy_d, &
+              dws%resz_d)
+         sweeps = gi%rst_finder%n_sweeps
+         this%max_sweeps = max(this%max_sweeps, sweeps)
+      end if
+      call profiler_end_region('LPT_prev_el_newton')
+      t1 = MPI_Wtime()
+
+      ! 2. Device validation and stable compaction of the failed particles
+      call profiler_start_region('LPT_validate_compact')
+      call lpt_locate_validate(dws%rst_d, dws%resx_d, dws%resy_d, &
+           dws%resz_d, x%x_d, y%x_d, z%x_d, dws%attempt_d, dws%failed_d, &
+           lim, tol, 1.0e-12_dp, n, dws%counts_d)
+      call lpt_locate_select(dws%temp_d, dws%temp_bytes, dws%failed_d, &
+           dws%idx_d, n, dws%counts_d)
+      call device_memcpy(cnt, dws%counts_d, 5, DEVICE_TO_HOST, .true.)
+      if (n .eq. 0) cnt = 0
+      m = cnt(4)
+      call profiler_end_region('LPT_validate_compact')
+      t2 = MPI_Wtime()
+
+      ! 3. Element search for the failed subset (subset-only staging)
+      n_acc = 0
+      n_unres = 0
+      n_solves = 0
+      allocate(unres(m))
+      if (m .gt. 0) then
+         call profiler_start_region('LPT_stage_failed')
+         call dws%reserve_fail(m)
+         call device_masked_gather_copy_0(dws%st_x%x_d, x%x_d, dws%idx_d, &
+              n, m)
+         call device_masked_gather_copy_0(dws%st_y%x_d, y%x_d, dws%idx_d, &
+              n, m)
+         call device_masked_gather_copy_0(dws%st_z%x_d, z%x_d, dws%idx_d, &
+              n, m)
+         call device_memcpy(dws%st_x%x, dws%st_x%x_d, m, DEVICE_TO_HOST, &
+              .false.)
+         call device_memcpy(dws%st_y%x, dws%st_y%x_d, m, DEVICE_TO_HOST, &
+              .false.)
+         call device_memcpy(dws%st_z%x, dws%st_z%x_d, m, DEVICE_TO_HOST, &
+              .false.)
+         call device_memcpy(dws%idx_h, dws%idx_d, m + 1, DEVICE_TO_HOST, &
+              .true.)
+         call profiler_end_region('LPT_stage_failed')
+
+         call profiler_start_region('LPT_local_fallback')
+         allocate(xyz_s(3, m), rst_s(3, m), res_s(3, m), el_s(m), &
+              valid_s(m))
+         do k = 1, m
+            xyz_s(1, k) = dws%st_x%x(k)
+            xyz_s(2, k) = dws%st_y%x(k)
+            xyz_s(3, k) = dws%st_z%x(k)
+         end do
+         call gi%find_local_points(xyz_s, m, el_s, rst_s, res_s, valid_s, &
+              fast = .true.)
+         n_solves = sum(gi%ws_ncand(1:m))
+         ! Acceptance as in find_points_local_first (subset only)
+         do k = 1, m
+            thr = real(tol, xp) * max(1.0_xp, norm2(real(xyz_s(:, k), xp)))
+            if (valid_s(k) .and. norm2(real(res_s(:, k), xp)) .le. thr) then
+               n_acc = n_acc + 1
+               dws%idx_acc(n_acc) = dws%idx_h(k + 1)
+               dws%el_acc(n_acc) = el_s(k)
+               dws%rst_acc(:, n_acc) = rst_s(:, k)
+            else
+               n_unres = n_unres + 1
+               unres(n_unres) = dws%idx_h(k + 1)
+            end if
+         end do
+         call profiler_end_region('LPT_local_fallback')
+
+         call profiler_start_region('LPT_merge')
+         if (n_acc .gt. 0) then
+            call device_memcpy(dws%idx_acc, dws%idx_acc_d, n_acc, &
+                 HOST_TO_DEVICE, .false.)
+            call device_memcpy(dws%el_acc, dws%el_acc_d, n_acc, &
+                 HOST_TO_DEVICE, .false.)
+            call device_memcpy(dws%rst_acc, dws%rst_acc_d, 3 * n_acc, &
+                 HOST_TO_DEVICE, .false.)
+            call lpt_locate_scatter(dws%idx_acc_d, dws%el_acc_d, &
+                 dws%rst_acc_d, n_acc, dws%el_d, dws%rst_d)
+         end if
+         call profiler_end_region('LPT_merge')
+         deallocate(xyz_s, rst_s, res_s, el_s, valid_s)
+      end if
+      t3 = MPI_Wtime()
+
+      ! 4. Collective decision: does any rank need the global search?
+      u_glob(1) = n_unres
+      call MPI_Allreduce(MPI_IN_PLACE, u_glob, 1, MPI_INTEGER, MPI_SUM, &
+           NEKO_COMM, ierr)
+      t4 = MPI_Wtime()
+      t5 = t4
+      if (u_glob(1) .eq. 0) then
+         call profiler_start_region('LPT_weights_refresh')
+         call gi%set_local_locations_device(n, dws%el_d, dws%rst_d)
+         call profiler_end_region('LPT_weights_refresh')
+         dws%valid = .true.
+         dws%n = n
+         finalized = .true.
+         t5 = MPI_Wtime()
+      else
+         ! Some rank has particles outside its elements: host path for this
+         ! step (full staging), with all locally located particles passed
+         ! as known (already validated: zero residual is passed).
+         call profiler_start_region('LPT_global_fallback')
+         allocate(el_h(max(n, 1)), rst_h(3, max(n, 1)), res_h(3, max(n, 1)))
+         allocate(known(n))
+         if (n .gt. 0) then
+            call device_memcpy(el_h, dws%el_d, n, DEVICE_TO_HOST, .false.)
+            call device_memcpy(rst_h, dws%rst_d, 3 * n, DEVICE_TO_HOST, &
+                 .false.)
+            call x%copy_from(DEVICE_TO_HOST, .false.)
+            call y%copy_from(DEVICE_TO_HOST, .false.)
+            call z%copy_from(DEVICE_TO_HOST, .true.)
+         end if
+         res_h = 0.0_rp
+         known = .true.
+         do k = 1, n_unres
+            known(unres(k)) = .false.
+         end do
+         call gi%find_points_local_first(x%x, y%x, z%x, n, known, el_h, &
+              rst_h, res_h)
+         dws%valid = .false.
+         deallocate(el_h, rst_h, res_h, known)
+         call profiler_end_region('LPT_global_fallback')
+         t5 = MPI_Wtime()
+      end if
+      t6 = MPI_Wtime()
+
+      pe_counts(1) = n
+      pe_counts(2) = cnt(1)
+      pe_counts(3) = cnt(3)
+      pe_counts(4) = n_solves
+      pe_counts(5) = cnt(2)
+      pe_counts(6) = cnt(5)
+      this%t_pe(1:5) = [t1 - t0, t2 - t1, t3 - t2, t5 - t3, t6 - t5]
+      write(log_buf, '(A,I0,A,I0,A,I0,A,I0,A,I0,A,I0)') &
+           'LPT device location (rank 0): failed ', m, ', accepted by ' // &
+           'element search ', n_acc, ', unresolved (all ranks) ', &
+           u_glob(1), ', workspace allocations ', dws%n_allocs, &
+           ', weight allocations ', gi%local_interp%n_weight_allocs, &
+           ', weight capacity ', gi%local_interp%capacity
+      call neko_log%message(log_buf)
+      deallocate(unres)
+    end associate
+  end subroutine locate_device
+
+  !> Refill the device location cache from the host location data after a
+  !! host-path step (migration): the local order of the interpolation data
+  !! equals the particle order after migration.
+  subroutine refill_device_cache(this, gi, particles)
+    class(lpt_migrate_t), intent(inout) :: this
+    type(global_interpolation_t), intent(inout) :: gi
+    type(particles_t), intent(inout) :: particles
+    integer :: n
+
+    call profiler_start_region('LPT_cache_update')
+    n = particles%n
+    call this%dws%reserve(n)
+    if (n .gt. 0) then
+       call device_memcpy(gi%el_owner0_local, this%dws%el_d, n, &
+            HOST_TO_DEVICE, .false.)
+       call device_memcpy(gi%rst_local, this%dws%rst_d, 3 * n, &
+            HOST_TO_DEVICE, .true.)
+    end if
+    this%dws%valid = .true.
+    this%dws%n = n
+    call profiler_end_region('LPT_cache_update')
+  end subroutine refill_device_cache
+
+  !> Device-resident final locations of the n particles (element indices,
+  !! 0-based, and interleaved reference coordinates), if available.
+  logical function device_locations(this, n, el_d, rst_d)
+    class(lpt_migrate_t), intent(in) :: this
+    integer, intent(in) :: n
+    type(c_ptr), intent(out) :: el_d, rst_d
+    device_locations = this%use_device .and. this%dws%valid .and. &
+         this%dws%n .eq. n
+    el_d = this%dws%el_d
+    rst_d = this%dws%rst_d
+  end function device_locations
 
   !> Mark interpolation data as local after migration has completed.
   !! @param global_interp Interpolation object to update.
