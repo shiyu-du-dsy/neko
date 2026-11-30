@@ -200,7 +200,6 @@ contains
     character(len=:), allocatable :: restart_file
     logical :: restarting
     logical :: local_first
-    logical :: prev_element
 
     call this%free()
 
@@ -228,10 +227,8 @@ contains
     end select
     call json_get_or_default(json, "migration_local_first", local_first, &
          .true.)
-    call json_get_or_default(json, "migration_previous_element", &
-         prev_element, .true.)
     call this%migration%init(this%lag_len, migration_strategy_id, &
-         local_first, prev_element)
+         local_first)
 
     call json_get(json, "inertia", this%inertia)
 

@@ -1418,13 +1418,17 @@ contains
   !! <= tolerance * max(1, |xyz|). This is stricter than the padded validity
   !! criterion, so located points also satisfy it.
   subroutine global_interpolation_find_in_elements(this, x, y, z, n, el, &
-       rst, res, located)
+       rst, res, located, rst_guess)
     class(global_interpolation_t), target, intent(inout) :: this
     integer, intent(in) :: n
     real(kind=rp), intent(in) :: x(n), y(n), z(n)
     integer, intent(in) :: el(n)
     real(kind=rp), intent(out) :: rst(3, n), res(3, n)
     logical, intent(out) :: located(n)
+    !> Optional initial guesses of the Newton iteration (warm start), e.g.
+    !! the previous reference coordinates of the points in el. Without it
+    !! the iteration starts from the element centre as usual.
+    real(kind=rp), intent(in), optional :: rst_guess(3, n)
     real(kind=xp) :: lim
     integer :: i
 
@@ -1444,9 +1448,20 @@ contains
        call device_memcpy(this%ws_cand, this%ws_cand_d, n, &
             HOST_TO_DEVICE, .false.)
     end if
-    call this%rst_finder%find(this%ws_rst, this%ws_x, this%ws_y, this%ws_z, &
-         this%ws_cand, n, this%ws_resx, this%ws_resy, this%ws_resz, &
-         fused = .true.)
+    if (present(rst_guess)) then
+       this%ws_rst%x(:, 1:n) = rst_guess
+       if (NEKO_BCKND_DEVICE .eq. 1) then
+          call device_memcpy(this%ws_rst%x, this%ws_rst%x_d, 3 * n, &
+               HOST_TO_DEVICE, .false.)
+       end if
+       call this%rst_finder%find_from_guess(this%ws_rst, this%ws_x, &
+            this%ws_y, this%ws_z, this%ws_cand, n, this%ws_resx, &
+            this%ws_resy, this%ws_resz, fused = .true.)
+    else
+       call this%rst_finder%find(this%ws_rst, this%ws_x, this%ws_y, &
+            this%ws_z, this%ws_cand, n, this%ws_resx, this%ws_resy, &
+            this%ws_resz, fused = .true.)
+    end if
     if (NEKO_BCKND_DEVICE .eq. 1) then
        call device_memcpy(this%ws_rst%x, this%ws_rst%x_d, 3 * n, &
             DEVICE_TO_HOST, .false.)

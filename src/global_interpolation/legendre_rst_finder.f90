@@ -60,10 +60,18 @@ module legendre_rst_finder
      !> Persistent convergence flags for the device Newton iteration
      !! (capacity-based, grows with 25 % headroom, never shrinks).
      type(vector_t) :: conv_pts
+     !> Number of Newton sweeps of the last device solve (diagnostics; the
+     !! device iteration runs until all points have converged, so this is
+     !! the largest per-point iteration count of the batch). -1 on the CPU.
+     integer :: n_sweeps = -1
    contains
      procedure, pass(this) :: init => legendre_rst_finder_init
      procedure, pass(this) :: free => legendre_rst_finder_free
      procedure, pass(this) :: find => legendre_rst_finder_find
+     !> Same Newton iteration as find, but starting from initial guesses
+     !! supplied by the caller (warm start) instead of rst = 0.
+     procedure, pass(this) :: find_from_guess => &
+          legendre_rst_finder_find_from_guess
      !> Release the persistent Newton work array.
      procedure, pass(this) :: free_workspace => &
           legendre_rst_finder_free_workspace
@@ -169,7 +177,6 @@ contains
     !! can change the choice between equally valid candidate elements.
     !! Opt-in for LPT only; the default keeps the original numerics.
     logical, intent(in), optional :: fused
-    type(c_ptr) :: el_cands_d = c_null_ptr
     logical :: use_fused
 
     use_fused = .false.
@@ -178,7 +185,53 @@ contains
     !> Find the elements that contain the points
     if (n_point_cand .lt. 1) return
 
+    ! Initial guess: the element centre
     rst_local_cand = 0.0_rp
+
+    call legendre_rst_finder_solve(this, rst_local_cand, x_t, y_t, z_t, &
+         el_cands, n_point_cand, resx, resy, resz, use_fused)
+
+  end subroutine legendre_rst_finder_find
+
+  !> Newton iteration starting from caller-supplied initial guesses (warm
+  !! start). Identical to find (same equations, Jacobian, convergence
+  !! criterion, tolerance and iteration limit), except that rst_local_cand is
+  !! not reset: on input it holds the initial guess of each point (its device
+  !! copy on device backends, its host copy on the CPU).
+  !! @param rst_local_cand Initial guesses on input, results on output.
+  !! @note Arguments as for find.
+  subroutine legendre_rst_finder_find_from_guess(this, rst_local_cand, &
+       x_t, y_t, z_t, el_cands, n_point_cand, resx, resy, resz, fused)
+    class(legendre_rst_finder_t), intent(inout) :: this
+    type(matrix_t), intent(inout) :: rst_local_cand
+    type(vector_t), intent(in) :: x_t, y_t, z_t
+    integer, intent(in) :: n_point_cand
+    integer, intent(inout) :: el_cands(:)
+    type(vector_t), intent(inout) :: resx, resy, resz
+    logical, intent(in), optional :: fused
+    logical :: use_fused
+
+    use_fused = .false.
+    if (present(fused)) use_fused = fused
+    if (n_point_cand .lt. 1) return
+
+    call legendre_rst_finder_solve(this, rst_local_cand, x_t, y_t, z_t, &
+         el_cands, n_point_cand, resx, resy, resz, use_fused)
+
+  end subroutine legendre_rst_finder_find_from_guess
+
+  !> Backend dispatch of the Newton iteration; rst_local_cand holds the
+  !! initial guesses on input.
+  subroutine legendre_rst_finder_solve(this, rst_local_cand, x_t, y_t, z_t, &
+       el_cands, n_point_cand, resx, resy, resz, use_fused)
+    class(legendre_rst_finder_t), intent(inout) :: this
+    type(matrix_t), intent(inout) :: rst_local_cand
+    type(vector_t), intent(in) :: x_t, y_t, z_t
+    integer, intent(in) :: n_point_cand
+    integer, intent(inout) :: el_cands(:)
+    type(vector_t), intent(inout) :: resx, resy, resz
+    logical, intent(in) :: use_fused
+    type(c_ptr) :: el_cands_d
 
     if (NEKO_BCKND_DEVICE .eq. 1) then
        el_cands_d = device_get_ptr(el_cands)
@@ -186,15 +239,13 @@ contains
             x_t%x_d, y_t%x_d, z_t%x_d, &
             el_cands_d, n_point_cand, &
             resx%x_d, resy%x_d, resz%x_d)
-
     else
-       call find_rst_legendre_cpu(this, rst_local_cand%x, x_t%x, y_t%x, z_t%x, &
-            el_cands, n_point_cand, &
+       call find_rst_legendre_cpu(this, rst_local_cand%x, x_t%x, y_t%x, &
+            z_t%x, el_cands, n_point_cand, &
             resx%x, resy%x, resz%x, use_fused)
-
     end if
 
-  end subroutine legendre_rst_finder_find
+  end subroutine legendre_rst_finder_solve
 
   !> Using the Legendre polynomials to find the rst coordinates on GPU.
   !! @param rst holds the computed rst values
@@ -239,6 +290,7 @@ contains
        !print *, conv_sum
        if( iter .ge. this%max_iter) converged = .true.
     end do
+    this%n_sweeps = iter
 
     end associate
   end subroutine find_rst_legendre_device
@@ -279,7 +331,7 @@ contains
     lx = this%Xh%lx
     if (n_pts .lt. 1) return
 
-    rst = 0.0_rp
+    ! rst holds the initial guesses (set by find or find_from_guess)
     ! If performance critical we should do multiple points at the time
     ! Currently we do one point at the time
     do i = 1, n_pts

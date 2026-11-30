@@ -32,7 +32,7 @@
 !
 !> Particle redistribution support for LPT.
 module lpt_migrate
-  use num_types, only : rp, dp
+  use num_types, only : rp, dp, xp
   use global_interpolation, only : global_interpolation_t
   use glb_intrp_comm, only : glb_intrp_comm_t
   use lpt_periodic_bc, only : lpt_periodic_bc_t
@@ -96,17 +96,23 @@ module lpt_migrate
      integer :: lag_len = 0
      integer :: strategy = LPT_MIGRATE_TO_OWNER
      !> Locate particles on their current rank first and only use the
-     !! global search for those that left it (owner strategy only).
+     !! global search for those that left it (owner strategy only). Within
+     !! the rank, each particle is first located in its previous element
+     !! with a Newton iteration started from its previous reference
+     !! coordinates, before the element search.
      logical :: local_first = .true.
-     !> Try each particle's previous element before the element search
-     !! (owner strategy with local_first only). Opt-in.
-     logical :: prev_element = .false.
      !> Previous-element cache, aligned with the local particle order after
      !! the last migration: element (0-based, on this rank) and the id of the
      !! particle it belongs to. An entry is only used if the particle at that
      !! position still has the same id.
      integer, allocatable :: cache_el(:)
      integer, allocatable :: cache_ids(:)
+     !> Reference coordinates of the cached element (final accepted location
+     !! after the last migration), used as Newton initial guesses (G1c).
+     real(kind=rp), allocatable :: cache_rst(:,:)
+     !> Largest number of Newton sweeps of a previous-element solve so far
+     !! (device backends; rank-local).
+     integer :: max_sweeps = 0
      !> Rank-local times of the last previous-element-first location:
      !! cache lookup, previous-element Newton, validation, element/global
      !! search, cache update.
@@ -132,23 +138,18 @@ contains
   !! @param strategy Optional migration strategy identifier.
   !! @param local_first Optional, use local-first particle location for the
   !! owner strategy (default true).
-  !! @param prev_element Optional, try the previous element of each particle
-  !! first (requires local_first, default false).
-  subroutine lpt_migrate_init(this, lag_len, strategy, local_first, &
-       prev_element)
+  subroutine lpt_migrate_init(this, lag_len, strategy, local_first)
     class(lpt_migrate_t), intent(inout) :: this
     integer, intent(in) :: lag_len
     integer, intent(in), optional :: strategy
     logical, intent(in), optional :: local_first
-    logical, intent(in), optional :: prev_element
 
     this%lag_len = lag_len
     this%strategy = LPT_MIGRATE_TO_OWNER
     if (present(strategy)) this%strategy = strategy
     this%local_first = .true.
     if (present(local_first)) this%local_first = local_first
-    this%prev_element = .false.
-    if (present(prev_element)) this%prev_element = prev_element
+    this%max_sweeps = 0
     call this%invalidate_cache()
   end subroutine lpt_migrate_init
 
@@ -158,6 +159,7 @@ contains
     class(lpt_migrate_t), intent(inout) :: this
     if (allocated(this%cache_el)) deallocate(this%cache_el)
     if (allocated(this%cache_ids)) deallocate(this%cache_ids)
+    if (allocated(this%cache_rst)) deallocate(this%cache_rst)
   end subroutine invalidate_cache
 
   !> Reset migration settings to defaults.
@@ -167,7 +169,7 @@ contains
     this%lag_len = 0
     this%strategy = LPT_MIGRATE_TO_OWNER
     this%local_first = .true.
-    this%prev_element = .false.
+    this%max_sweeps = 0
     call this%invalidate_cache()
   end subroutine lpt_migrate_free
 
@@ -233,8 +235,9 @@ contains
     integer :: rank
     logical :: migration_needed
     integer :: counts(5)
-    integer :: pe_counts(4)
-    integer :: all_counts(9)
+    integer :: pe_counts(6)
+    integer :: all_counts(11)
+    integer :: last_sweeps
     real(kind=dp) :: t0
     character(len=256) :: log_buf
 
@@ -273,9 +276,10 @@ contains
       ! same contract as find_points.
       call profiler_start_region('LPT_locate_particles')
       pe_counts = 0
-      if (this%local_first .and. this%prev_element) then
+      last_sweeps = -1
+      if (this%local_first) then
          call this%locate_prev_element_first(global_interp, particles, &
-              pe_counts)
+              pe_counts, last_sweeps)
       else if (this%local_first) then
          call global_interp%find_points_local_first(x%x, y%x, z%x, n)
       else
@@ -344,21 +348,35 @@ contains
 
       ! One collective for the global particle count and the diagnostics
       all_counts(1:5) = counts
-      all_counts(6:9) = pe_counts
-      call MPI_Allreduce(MPI_IN_PLACE, all_counts, 9, MPI_INTEGER, MPI_SUM, &
-           NEKO_COMM, ierr)
+      all_counts(6:11) = pe_counts
+      call MPI_Allreduce(MPI_IN_PLACE, all_counts, 11, MPI_INTEGER, &
+           MPI_SUM, NEKO_COMM, ierr)
       counts = all_counts(1:5)
-      pe_counts = all_counts(6:9)
+      pe_counts = all_counts(6:11)
       n_global = counts(1) - counts(5)
-      if (this%local_first .and. this%prev_element) then
+      if (this%local_first) then
          write(log_buf, '(A,I0,A,I0,A,F7.3,A)') &
               'LPT previous element: tried ', pe_counts(2), ', located ', &
               pe_counts(3), ' (', 100.0_dp * real(pe_counts(3), dp) / &
               real(max(1, pe_counts(1)), dp), ' % of all)'
          call neko_log%message(log_buf)
+         write(log_buf, '(A,I0,A,I0,A,I0)') &
+              'LPT Newton solves: previous element warm ', pe_counts(5), &
+              ', cold ', pe_counts(2) - pe_counts(5), &
+              ', element search (cold) ', pe_counts(4)
+         call neko_log%message(log_buf)
+         write(log_buf, '(A,I0,A,I0,A,F7.3,A,I0)') &
+              'LPT warm start: located ', pe_counts(6), ' of ', &
+              pe_counts(5), ' (', 100.0_dp * real(pe_counts(6), dp) / &
+              real(max(1, pe_counts(5)), dp), ' %), failures ', &
+              pe_counts(5) - pe_counts(6)
+         call neko_log%message(log_buf)
+         ! Device solves iterate until every point has converged: the sweep
+         ! count is the largest per-point iteration count (-1: CPU, where
+         ! iterations are not counted).
          write(log_buf, '(A,I0,A,I0)') &
-              'LPT Newton solves: previous element ', pe_counts(2), &
-              ', element search ', pe_counts(4)
+              'LPT previous-element Newton sweeps (rank 0): ', last_sweeps, &
+              ', max so far ', this%max_sweeps
          call neko_log%message(log_buf)
          write(log_buf, '(A,5(1X,E10.3))') 'LPT prev-element times (s): ' // &
               'lookup/newton/validate/search/cache', this%t_pe
@@ -621,11 +639,16 @@ contains
   !!    and the global search if needed.
   !! @param pe_counts On return: particles, guesses, located in the previous
   !! element, Newton solves of the element search (rank-local).
-  subroutine locate_prev_element_first(this, gi, particles, pe_counts)
+  subroutine locate_prev_element_first(this, gi, particles, pe_counts, &
+       sweeps)
     class(lpt_migrate_t), intent(inout) :: this
     type(global_interpolation_t), intent(inout) :: gi
     type(particles_t), intent(inout) :: particles
-    integer, intent(out) :: pe_counts(4)
+    integer, intent(out) :: pe_counts(6)
+    integer, intent(out) :: sweeps
+    real(kind=rp), allocatable :: rst_guess(:,:)
+    logical, allocatable :: warm(:)
+    real(kind=xp) :: lim
     integer, allocatable :: guess_idx(:), el_known(:), el_g(:)
     real(kind=rp), allocatable :: xg(:), yg(:), zg(:)
     real(kind=rp), allocatable :: rst_g(:,:), res_g(:,:)
@@ -646,6 +669,8 @@ contains
        end do
     end if
     allocate(guess_idx(m), el_g(m), xg(m), yg(m), zg(m))
+    allocate(rst_guess(3, m), warm(m))
+    lim = 1.0_xp + gi%padding
     k = 0
     if (m .gt. 0) then
        do i = 1, min(n, size(this%cache_ids))
@@ -656,6 +681,20 @@ contains
              xg(k) = particles%x%x(i)
              yg(k) = particles%y%x(i)
              zg(k) = particles%z%x(i)
+             ! Warm start from the cached (previously accepted) reference
+             ! coordinates; a non-finite or out-of-range cached value starts
+             ! from the element centre instead (NaN fails the test).
+             warm(k) = .false.
+             if (allocated(this%cache_rst)) then
+                warm(k) = abs(this%cache_rst(1, i)) .le. lim .and. &
+                     abs(this%cache_rst(2, i)) .le. lim .and. &
+                     abs(this%cache_rst(3, i)) .le. lim
+             end if
+             if (warm(k)) then
+                rst_guess(:, k) = this%cache_rst(:, i)
+             else
+                rst_guess(:, k) = 0.0_rp
+             end if
           end if
        end do
     end if
@@ -665,8 +704,13 @@ contains
     ! 2. Newton iteration in the previous elements (batched)
     call profiler_start_region('LPT_prev_el_newton')
     allocate(rst_g(3, m), res_g(3, m), located(m))
+    ! Warm start from the previous reference coordinates (cold guesses,
+    ! rst = 0, for invalid cache values)
     call gi%find_points_in_elements(xg, yg, zg, m, el_g, rst_g, res_g, &
-         located)
+         located, rst_guess)
+    sweeps = -1
+    if (m .gt. 0) sweeps = gi%rst_finder%n_sweeps
+    this%max_sweeps = max(this%max_sweeps, sweeps)
     call profiler_end_region('LPT_prev_el_newton')
     t2 = MPI_Wtime()
 
@@ -686,8 +730,11 @@ contains
     pe_counts(1) = n
     pe_counts(2) = m
     pe_counts(3) = count(located)
+    pe_counts(5) = count(warm)
+    pe_counts(6) = count(warm .and. located)
     call profiler_end_region('LPT_prev_el_validate')
     deallocate(guess_idx, el_g, xg, yg, zg, rst_g, res_g, located)
+    deallocate(rst_guess, warm)
     t3 = MPI_Wtime()
 
     ! 3. Element search (and global search) for the remaining particles
@@ -721,7 +768,7 @@ contains
 
     real(kind=dp) :: t0
 
-    if (.not. (this%local_first .and. this%prev_element)) return
+    if (.not. this%local_first) return
     t0 = MPI_Wtime()
     call profiler_start_region('LPT_cache_update')
     n = particles%n
@@ -731,11 +778,17 @@ contains
     if (allocated(this%cache_ids)) then
        if (size(this%cache_ids) .ne. n) deallocate(this%cache_ids)
     end if
+    if (allocated(this%cache_rst)) then
+       if (size(this%cache_rst, 2) .ne. n) deallocate(this%cache_rst)
+    end if
     if (.not. allocated(this%cache_el)) allocate(this%cache_el(n))
     if (.not. allocated(this%cache_ids)) allocate(this%cache_ids(n))
+    if (.not. allocated(this%cache_rst)) allocate(this%cache_rst(3, n))
     if (n .gt. 0) then
+       ! Final accepted locations on this rank, in particle order
        this%cache_el = gi%el_owner0_local(1:n)
        this%cache_ids = particles%ids(1:n)
+       this%cache_rst = gi%rst_local(:, 1:n)
     end if
     call profiler_end_region('LPT_cache_update')
     this%t_pe(5) = MPI_Wtime() - t0

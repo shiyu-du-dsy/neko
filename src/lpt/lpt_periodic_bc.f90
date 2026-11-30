@@ -146,7 +146,15 @@ contains
 
     if (n .eq. 0) return
     if (.not. this%periodic_enabled .and. &
-         .not. this%rotational_periodic_enabled) return
+         .not. this%rotational_periodic_enabled) then
+       ! Nothing to wrap, but the point location that follows reads the
+       ! host coordinates: refresh them from the device (as the periodic
+       ! path does below).
+       if (NEKO_BCKND_DEVICE .eq. 1) then
+          call lpt_periodic_bc_sync_from_device(x, y, z)
+       end if
+       return
+    end if
 
     if (NEKO_BCKND_DEVICE .eq. 1) then
        if (this%rotational_periodic_enabled) then
