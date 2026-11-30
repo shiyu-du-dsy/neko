@@ -40,7 +40,7 @@ module legendre_rst_finder
   use vector, only: vector_t
   use matrix, only: matrix_t
   use math, only: NEKO_EPS, matinv39
-  use tensor_cpu, only: tnsr3d_cpu, tnsr3d_interp_grad_cpu
+  use tensor_cpu, only: tnsr3d_cpu, tnsr3d_interp_grad_cpu, tnsr3d_el_cpu
   use device_local_interpolation, only: device_find_rst_legendre
   use, intrinsic :: iso_c_binding, only: c_ptr, c_null_ptr
   use device, only: device_alloc, device_free, device_memcpy, &
@@ -64,6 +64,9 @@ module legendre_rst_finder
      procedure, pass(this) :: init => legendre_rst_finder_init
      procedure, pass(this) :: free => legendre_rst_finder_free
      procedure, pass(this) :: find => legendre_rst_finder_find
+     !> Release the persistent Newton work array.
+     procedure, pass(this) :: free_workspace => &
+          legendre_rst_finder_free_workspace
   end type legendre_rst_finder_t
 
 contains
@@ -120,6 +123,11 @@ contains
 
   end subroutine legendre_rst_finder_init
 
+  subroutine legendre_rst_finder_free_workspace(this)
+    class(legendre_rst_finder_t), intent(inout) :: this
+    call this%conv_pts%free()
+  end subroutine legendre_rst_finder_free_workspace
+
   subroutine legendre_rst_finder_free(this)
     class(legendre_rst_finder_t), intent(inout) :: this
 
@@ -148,14 +156,24 @@ contains
 !! @param resy A vector to store the residuals in the y-direction.
 !! @param resz A vector to store the residuals in the z-direction.
   subroutine legendre_rst_finder_find(this, rst_local_cand, x_t, y_t, z_t, &
-       el_cands, n_point_cand, resx, resy, resz)
+       el_cands, n_point_cand, resx, resy, resz, fused)
     class(legendre_rst_finder_t), intent(inout) :: this
     type(matrix_t), intent(inout) :: rst_local_cand
     type(vector_t), intent(in) :: x_t, y_t, z_t
     integer, intent(in) :: n_point_cand
     integer, intent(inout) :: el_cands(:)
     type(vector_t), intent(inout) :: resx, resy, resz
+    !> Optional (CPU backend only): evaluate x(rst) and its Jacobian with one
+    !! fused tensor contraction per coordinate. Faster, but rounds
+    !! differently from the default sequence of single contractions, which
+    !! can change the choice between equally valid candidate elements.
+    !! Opt-in for LPT only; the default keeps the original numerics.
+    logical, intent(in), optional :: fused
     type(c_ptr) :: el_cands_d = c_null_ptr
+    logical :: use_fused
+
+    use_fused = .false.
+    if (present(fused)) use_fused = fused
 
     !> Find the elements that contain the points
     if (n_point_cand .lt. 1) return
@@ -172,7 +190,7 @@ contains
     else
        call find_rst_legendre_cpu(this, rst_local_cand%x, x_t%x, y_t%x, z_t%x, &
             el_cands, n_point_cand, &
-            resx%x, resy%x, resz%x)
+            resx%x, resy%x, resz%x, use_fused)
 
     end if
 
@@ -232,7 +250,7 @@ contains
   !! @param n_pts the number of points
   !! @param res{x,y,z} are the difference between pt_{xyz} and xyz
   subroutine find_rst_legendre_cpu(this, rst, pt_x, pt_y, pt_z, &
-       el_list, n_pts, resx, resy, resz)
+       el_list, n_pts, resx, resy, resz, fused)
     type(legendre_rst_finder_t), intent(inout) :: this
     integer, intent(in) :: n_pts
     real(kind=rp), intent(inout) :: rst(3, n_pts)
@@ -243,6 +261,7 @@ contains
     real(kind=rp), intent(inout) :: resy(n_pts)
     real(kind=rp), intent(inout) :: resz(n_pts)
     integer, intent(in) :: el_list(n_pts)
+    logical, intent(in) :: fused
     real(kind=rp) :: r_legendre(1, this%Xh%lx)
     real(kind=rp) :: s_legendre(this%Xh%lx, 1)
     real(kind=rp) :: t_legendre(this%Xh%lx, 1)
@@ -302,22 +321,52 @@ contains
              dt_legendre(j+1, 1) = ((j-1.0_xp)+1.0_xp) * t_legendre(j, 1) &
                   + rst(3,i)*dt_legendre(j, 1)
           end do
-          ! Compute the current xyz value and the jacobian,
-          ! jac(d, c) = d(x_c)/d(r_d), in one fused pass per coordinate.
-          ! The element's coefficients are passed in place: x is
-          ! allocatable, so the sections are contiguous and no copy is made.
-          call tnsr3d_interp_grad_cpu(this%x_hat%x(e:e_end), lx, &
-               r_legendre, s_legendre, t_legendre, &
-               dr_legendre, ds_legendre, dt_legendre, &
-               resx(i), jac(1,1), jac(2,1), jac(3,1))
-          call tnsr3d_interp_grad_cpu(this%y_hat%x(e:e_end), lx, &
-               r_legendre, s_legendre, t_legendre, &
-               dr_legendre, ds_legendre, dt_legendre, &
-               resy(i), jac(1,2), jac(2,2), jac(3,2))
-          call tnsr3d_interp_grad_cpu(this%z_hat%x(e:e_end), lx, &
-               r_legendre, s_legendre, t_legendre, &
-               dr_legendre, ds_legendre, dt_legendre, &
-               resz(i), jac(1,3), jac(2,3), jac(3,3))
+          if (fused) then
+             ! Compute the current xyz value and the jacobian,
+             ! jac(d, c) = d(x_c)/d(r_d), in one fused pass per coordinate.
+             ! The element's coefficients are passed in place: x is
+             ! allocatable, so the sections are contiguous and no copy is
+             ! made.
+             call tnsr3d_interp_grad_cpu(this%x_hat%x(e:e_end), lx, &
+                  r_legendre, s_legendre, t_legendre, &
+                  dr_legendre, ds_legendre, dt_legendre, &
+                  resx(i), jac(1,1), jac(2,1), jac(3,1))
+             call tnsr3d_interp_grad_cpu(this%y_hat%x(e:e_end), lx, &
+                  r_legendre, s_legendre, t_legendre, &
+                  dr_legendre, ds_legendre, dt_legendre, &
+                  resy(i), jac(1,2), jac(2,2), jac(3,2))
+             call tnsr3d_interp_grad_cpu(this%z_hat%x(e:e_end), lx, &
+                  r_legendre, s_legendre, t_legendre, &
+                  dr_legendre, ds_legendre, dt_legendre, &
+                  resz(i), jac(1,3), jac(2,3), jac(3,3))
+          else
+             ! Original (default) evaluation: one contraction per value
+             call tnsr3d_el_cpu(resx(i), 1, this%x_hat%x(e), lx, &
+                  r_legendre, s_legendre, t_legendre)
+             call tnsr3d_el_cpu(resy(i), 1, this%y_hat%x(e), lx, &
+                  r_legendre, s_legendre, t_legendre)
+             call tnsr3d_el_cpu(resz(i), 1, this%z_hat%x(e), lx, &
+                  r_legendre, s_legendre, t_legendre)
+             ! Compute the jacobian
+             call tnsr3d_el_cpu(jac(1,1), 1, this%x_hat%x(e), lx, &
+                  dr_legendre, s_legendre, t_legendre)
+             call tnsr3d_el_cpu(jac(1,2), 1, this%y_hat%x(e), lx, &
+                  dr_legendre, s_legendre, t_legendre)
+             call tnsr3d_el_cpu(jac(1,3), 1, this%z_hat%x(e), lx, &
+                  dr_legendre, s_legendre, t_legendre)
+             call tnsr3d_el_cpu(jac(2,1), 1, this%x_hat%x(e), lx, &
+                  r_legendre, ds_legendre, t_legendre)
+             call tnsr3d_el_cpu(jac(2,2), 1, this%y_hat%x(e), lx, &
+                  r_legendre, ds_legendre, t_legendre)
+             call tnsr3d_el_cpu(jac(2,3), 1, this%z_hat%x(e), lx, &
+                  r_legendre, ds_legendre, t_legendre)
+             call tnsr3d_el_cpu(jac(3,1), 1, this%x_hat%x(e), lx, &
+                  r_legendre, s_legendre, dt_legendre)
+             call tnsr3d_el_cpu(jac(3,2), 1, this%y_hat%x(e), lx, &
+                  r_legendre, s_legendre, dt_legendre)
+             call tnsr3d_el_cpu(jac(3,3), 1, this%z_hat%x(e), lx, &
+                  r_legendre, s_legendre, dt_legendre)
+          end if
           resx(i) = pt_x(i) - resx(i)
           resy(i) = pt_y(i) - resy(i)
           resz(i) = pt_z(i) - resz(i)

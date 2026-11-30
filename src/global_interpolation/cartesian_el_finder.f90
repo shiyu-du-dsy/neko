@@ -87,6 +87,8 @@ module cartesian_el_finder
      !! workspaces instead of a stack.
      procedure, pass(this) :: find_batch_array => &
           cartesian_el_finder_find_batch_array
+     !> Release the find_batch_array workspace.
+     procedure, pass(this) :: free_workspace => cartesian_el_finder_free_ws
      procedure, pass(this) :: compute_idx => cartesian_el_finder_compute_idx
      procedure, pass(this) :: compute_3idx => &
           cartesian_el_finder_compute_xyz_idxs

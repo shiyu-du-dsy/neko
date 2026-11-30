@@ -133,8 +133,9 @@ module global_interpolation
      !> If all points are local on this PE.
      !> Turns true if points are redistributed to their respective owners
      logical :: all_points_local = .false.
-     !> Check point validity after finding rst coordinates.
-     logical :: check_after_rst
+     !> Check point validity after finding rst coordinates. Defaults to true
+     !! (behaviour of the non-JSON constructors, as before the option).
+     logical :: check_after_rst = .true.
      !> Tolerance for Newton solve to find the correct rst coordinates.
      real(kind=dp) :: tolerance = GLOB_INTERP_TOL
      !> Padding
@@ -214,6 +215,11 @@ module global_interpolation
      !! the points that could not be located locally.
      procedure, pass(this) :: find_points_local_first => &
           global_interpolation_find_local_first
+     !> Newton iteration for points in given (local) elements only; no
+     !! element search and no communication. Explicitly invoked helper,
+     !! e.g. for previous-element-first particle location.
+     procedure, pass(this) :: find_points_in_elements => &
+          global_interpolation_find_in_elements
      generic :: find_points => find_points_xyz, find_points_coords, &
           find_points_coords1d
      !> Evaluate the value of the field in each point.
@@ -541,19 +547,7 @@ contains
     call this%temp_local%free()
     call this%temp%free()
     call this%masked_field%free()
-    if (allocated(this%ws_cand)) then
-       if (NEKO_BCKND_DEVICE .eq. 1) &
-            call device_unmap(this%ws_cand, this%ws_cand_d)
-       deallocate(this%ws_cand)
-    end if
-    if (allocated(this%ws_ncand)) deallocate(this%ws_ncand)
-    call this%ws_x%free()
-    call this%ws_y%free()
-    call this%ws_z%free()
-    call this%ws_resx%free()
-    call this%ws_resy%free()
-    call this%ws_resz%free()
-    call this%ws_rst%free()
+    call global_interpolation_release_ws(this)
     if (allocated(this%points_at_pe)) then
        do i = 0, this%pe_size-1
           call this%points_at_pe(i)%free()
@@ -633,6 +627,11 @@ contains
          this%pe_owner, this%el_owner0, this%rst, time_start)
     call global_interpolation_redist_owned(this)
     call global_interpolation_finalize_points(this, .false.)
+    ! General-purpose path: do not keep the point-search workspaces alive
+    ! between calls (same memory footprint as the original implementation).
+    ! They are only kept by the LPT entry points (find_points_local_first,
+    ! find_points_in_elements).
+    call global_interpolation_release_ws(this)
 
     call MPI_Barrier(this%comm, ierr)
     time2 = MPI_Wtime()
@@ -790,9 +789,9 @@ contains
          this%el_owner0_local, this%rst_local, res_local, &
          time_el_search = time_loc(1), time_newton = time_loc(2))
 
-    ! Profiling: report the slowest rank, as the former barriers did.
-    call MPI_Allreduce(MPI_IN_PLACE, time_loc, 2, MPI_DOUBLE_PRECISION, &
-         MPI_MAX, this%comm, ierr)
+    ! Synchronise as the original implementation did before choosing the
+    ! best candidates (barriers only; the times reported are rank-local).
+    call MPI_Barrier(this%comm, ierr)
     write(log_buf, '(A,E15.7)') &
          'Element candidates found, now time for finding rst, time ' // &
          'since start of find_points (s):', time1 - time_start + time_loc(1)
@@ -1114,7 +1113,7 @@ contains
   !! @param time_newton Optional. Rank-local wall time (s) spent in the
   !! Newton iteration (including host/device transfers).
   subroutine global_interpolation_find_local_points(this, xyz, n_points, &
-       el_owner0, rst, res, valid, time_el_search, time_newton)
+       el_owner0, rst, res, valid, time_el_search, time_newton, fast)
     class(global_interpolation_t), target, intent(inout) :: this
     integer, intent(in) :: n_points
     real(kind=rp), intent(in) :: xyz(3, n_points)
@@ -1124,6 +1123,9 @@ contains
     logical, intent(out), optional :: valid(n_points)
     real(kind=dp), intent(out), optional :: time_el_search
     real(kind=dp), intent(out), optional :: time_newton
+    !> Optional: use the fused CPU Newton evaluation (LPT entry points only,
+    !! see legendre_rst_finder_t%find). Default: original numerics.
+    logical, intent(in), optional :: fast
     type(stack_i4_t), target :: all_el_candidates
     integer, contiguous, pointer :: el_cands(:)
     integer :: i, j, ii, n_point_cand, cap
@@ -1216,7 +1218,7 @@ contains
        call this%rst_finder%find(this%ws_rst, &
             this%ws_x, this%ws_y, this%ws_z, &
             this%ws_cand, n_point_cand, &
-            this%ws_resx, this%ws_resy, this%ws_resz)
+            this%ws_resx, this%ws_resy, this%ws_resz, fused = fast)
     end if
     if (NEKO_BCKND_DEVICE .eq. 1 .and. n_point_cand .gt. 0) then
        call device_memcpy(this%ws_rst%x, this%ws_rst%x_d, 3 * n_point_cand, &
@@ -1402,6 +1404,131 @@ contains
 
   end subroutine global_interpolation_find_coords1d
 
+  !> Locate points in given elements of this rank: one Newton solve per
+  !! point (existing rst finder, initial guess, tolerance and iteration
+  !! limit), no element search, no communication. Does not modify the point
+  !! state of the object; only the find_local_points workspaces are reused.
+  !! @param x, y, z Coordinates of the points.
+  !! @param n Number of points (may be zero).
+  !! @param el Local elements (0-based, in [0, nelv)) to search in.
+  !! @param rst Resulting reference coordinates.
+  !! @param res Resulting residual x(rst) - xyz.
+  !! @param located True if the point lies inside its element:
+  !! |r|,|s|,|t| <= 1 + tolerance and the residual norm is
+  !! <= tolerance * max(1, |xyz|). This is stricter than the padded validity
+  !! criterion, so located points also satisfy it.
+  subroutine global_interpolation_find_in_elements(this, x, y, z, n, el, &
+       rst, res, located)
+    class(global_interpolation_t), target, intent(inout) :: this
+    integer, intent(in) :: n
+    real(kind=rp), intent(in) :: x(n), y(n), z(n)
+    integer, intent(in) :: el(n)
+    real(kind=rp), intent(out) :: rst(3, n), res(3, n)
+    logical, intent(out) :: located(n)
+    real(kind=xp) :: lim
+    integer :: i
+
+    if (n .eq. 0) return
+    call global_interpolation_reserve_ws(this, n)
+    this%ws_x%x(1:n) = x
+    this%ws_y%x(1:n) = y
+    this%ws_z%x(1:n) = z
+    this%ws_cand(1:n) = el
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       call device_memcpy(this%ws_x%x, this%ws_x%x_d, n, &
+            HOST_TO_DEVICE, .false.)
+       call device_memcpy(this%ws_y%x, this%ws_y%x_d, n, &
+            HOST_TO_DEVICE, .false.)
+       call device_memcpy(this%ws_z%x, this%ws_z%x_d, n, &
+            HOST_TO_DEVICE, .false.)
+       call device_memcpy(this%ws_cand, this%ws_cand_d, n, &
+            HOST_TO_DEVICE, .false.)
+    end if
+    call this%rst_finder%find(this%ws_rst, this%ws_x, this%ws_y, this%ws_z, &
+         this%ws_cand, n, this%ws_resx, this%ws_resy, this%ws_resz, &
+         fused = .true.)
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       call device_memcpy(this%ws_rst%x, this%ws_rst%x_d, 3 * n, &
+            DEVICE_TO_HOST, .false.)
+       call device_memcpy(this%ws_resx%x, this%ws_resx%x_d, n, &
+            DEVICE_TO_HOST, .false.)
+       call device_memcpy(this%ws_resy%x, this%ws_resy%x_d, n, &
+            DEVICE_TO_HOST, .false.)
+       call device_memcpy(this%ws_resz%x, this%ws_resz%x_d, n, &
+            DEVICE_TO_HOST, .true.)
+    end if
+
+    lim = 1.0_xp + this%tolerance
+    do i = 1, n
+       rst(:, i) = this%ws_rst%x(:, i)
+       res(1, i) = this%ws_resx%x(i)
+       res(2, i) = this%ws_resy%x(i)
+       res(3, i) = this%ws_resz%x(i)
+       located(i) = abs(rst(1, i)) .le. lim .and. &
+            abs(rst(2, i)) .le. lim .and. abs(rst(3, i)) .le. lim .and. &
+            norm2(real(res(:, i), xp)) .le. this%tolerance * &
+            max(1.0_xp, norm2(real([x(i), y(i), z(i)], xp)))
+    end do
+  end subroutine global_interpolation_find_in_elements
+
+  !> Release the point-search workspaces (find_local_points candidate
+  !! arrays, element finder and Newton work arrays).
+  subroutine global_interpolation_release_ws(this)
+    class(global_interpolation_t), target, intent(inout) :: this
+
+    if (allocated(this%ws_cand)) then
+       if (NEKO_BCKND_DEVICE .eq. 1) &
+            call device_unmap(this%ws_cand, this%ws_cand_d)
+       deallocate(this%ws_cand)
+    end if
+    if (allocated(this%ws_ncand)) deallocate(this%ws_ncand)
+    call this%ws_x%free()
+    call this%ws_y%free()
+    call this%ws_z%free()
+    call this%ws_resx%free()
+    call this%ws_resy%free()
+    call this%ws_resz%free()
+    call this%ws_rst%free()
+    if (allocated(this%el_finder)) then
+       select type (el_find => this%el_finder)
+       type is (cartesian_el_finder_t)
+          call el_find%free_workspace()
+       end select
+    end if
+    call this%rst_finder%free_workspace()
+  end subroutine global_interpolation_release_ws
+
+  !> Grow the find_local_points workspaces to hold n candidates (same
+  !! capacity policy as find_local_points). Used by find_in_elements.
+  subroutine global_interpolation_reserve_ws(this, n)
+    class(global_interpolation_t), target, intent(inout) :: this
+    integer, intent(in) :: n
+    integer :: cap
+
+    cap = n + n / 4
+    if (allocated(this%ws_cand)) then
+       if (size(this%ws_cand) .lt. n) then
+          if (NEKO_BCKND_DEVICE .eq. 1) &
+               call device_unmap(this%ws_cand, this%ws_cand_d)
+          deallocate(this%ws_cand)
+       end if
+    end if
+    if (.not. allocated(this%ws_cand)) then
+       allocate(this%ws_cand(max(1, cap)))
+       if (NEKO_BCKND_DEVICE .eq. 1) call device_map(this%ws_cand, &
+            this%ws_cand_d, size(this%ws_cand))
+    end if
+    if (this%ws_x%size() .lt. n) then
+       call this%ws_x%init(cap)
+       call this%ws_y%init(cap)
+       call this%ws_z%init(cap)
+       call this%ws_resx%init(cap)
+       call this%ws_resy%init(cap)
+       call this%ws_resz%init(cap)
+       call this%ws_rst%init(3, cap)
+    end if
+  end subroutine global_interpolation_reserve_ws
+
   !> Local-first point location.
   !! Produces the same state as `find_points` (per-point pe_owner,
   !! el_owner0 and rst in the input order, the rank maps used by
@@ -1438,16 +1565,32 @@ contains
   !! @param y The y-coordinates of the points.
   !! @param z The z-coordinates of the points.
   !! @param n_points The number of points on this rank (may be zero).
-  subroutine global_interpolation_find_local_first(this, x, y, z, n_points)
+  !! @param known Optional. Points already located by the caller on this
+  !! rank (e.g. with find_points_in_elements); they are not searched again.
+  !! The following arguments must be present together with known.
+  !! @param el_known Local element (0-based) of the known points.
+  !! @param rst_known Reference coordinates of the known points.
+  !! @param res_known Residuals of the known points.
+  !! @param n_solves Optional, number of Newton solves (element candidates)
+  !! performed by the local element search of this call.
+  subroutine global_interpolation_find_local_first(this, x, y, z, n_points, &
+       known, el_known, rst_known, res_known, n_solves)
     class(global_interpolation_t), target, intent(inout) :: this
     integer, intent(in) :: n_points
     real(kind=rp), intent(in) :: x(n_points)
     real(kind=rp), intent(in) :: y(n_points)
     real(kind=rp), intent(in) :: z(n_points)
+    logical, intent(in), optional :: known(n_points)
+    integer, intent(in), optional :: el_known(n_points)
+    real(kind=rp), intent(in), optional :: rst_known(3, n_points)
+    real(kind=rp), intent(in), optional :: res_known(3, n_points)
+    integer, intent(out), optional :: n_solves
     real(kind=rp), allocatable :: res(:,:), xyz_sub(:,:), rst_sub(:,:)
+    real(kind=rp), allocatable :: res_sub(:,:)
     integer, allocatable :: unres_idx(:), pe_sub(:), el_sub(:)
-    integer :: i, k, n_unres, ierr
-    integer :: counts(2)
+    logical, allocatable :: valid_sub(:)
+    integer :: i, k, n_unres, ierr, n_unknown
+    integer :: counts(3)
     real(kind=dp) :: t0, t1, t2, t3, t_setup, t_find, t_class
     real(kind=dp) :: t_pack
     real(kind=dp) :: t_el, t_newton
@@ -1471,8 +1614,47 @@ contains
     ! 1. Local location of all points (no communication)
     t_setup = MPI_Wtime()
     allocate(res(3, n_points), valid(n_points))
-    call this%find_local_points(this%xyz, n_points, this%el_owner0, &
-         this%rst, res, valid, time_el_search = t_el, time_newton = t_newton)
+    if (.not. present(known)) then
+       call this%find_local_points(this%xyz, n_points, this%el_owner0, &
+            this%rst, res, valid, time_el_search = t_el, &
+            time_newton = t_newton, fast = .true.)
+       n_unknown = n_points
+    else
+       ! Only the points not located by the caller are searched; the
+       ! results are scattered back into the input ordering.
+       n_unknown = count(.not. known)
+       allocate(unres_idx(n_unknown), xyz_sub(3, n_unknown))
+       allocate(el_sub(n_unknown), rst_sub(3, n_unknown))
+       allocate(res_sub(3, n_unknown), valid_sub(n_unknown))
+       k = 0
+       do i = 1, n_points
+          if (known(i)) then
+             this%el_owner0(i) = el_known(i)
+             this%rst(:, i) = rst_known(:, i)
+             res(:, i) = res_known(:, i)
+             valid(i) = .true.
+          else
+             k = k + 1
+             unres_idx(k) = i
+             xyz_sub(:, k) = this%xyz(:, i)
+          end if
+       end do
+       call this%find_local_points(xyz_sub, n_unknown, el_sub, rst_sub, &
+            res_sub, valid_sub, time_el_search = t_el, &
+            time_newton = t_newton, fast = .true.)
+       do k = 1, n_unknown
+          i = unres_idx(k)
+          this%el_owner0(i) = el_sub(k)
+          this%rst(:, i) = rst_sub(:, k)
+          res(:, i) = res_sub(:, k)
+          valid(i) = valid_sub(k)
+       end do
+       deallocate(unres_idx, xyz_sub, el_sub, rst_sub, res_sub, valid_sub)
+    end if
+    if (present(n_solves)) then
+       n_solves = 0
+       if (n_unknown .gt. 0) n_solves = sum(this%ws_ncand(1:n_unknown))
+    end if
     t_find = MPI_Wtime()
     ! Classification (host; the candidate results are on the host already):
     ! a point is accepted if valid and its residual is small.
@@ -1505,7 +1687,8 @@ contains
     ! 2. Global number of locally resolved / unresolved points
     counts(1) = n_points - n_unres
     counts(2) = n_unres
-    call MPI_Allreduce(MPI_IN_PLACE, counts, 2, MPI_INTEGER, MPI_SUM, &
+    counts(3) = n_points - n_unknown
+    call MPI_Allreduce(MPI_IN_PLACE, counts, 3, MPI_INTEGER, MPI_SUM, &
          this%comm, ierr)
     t1 = MPI_Wtime()
     t_pack = 0.0_dp
@@ -1524,6 +1707,12 @@ contains
          'Chose best candidates and classified points, time (s):', &
          t_class - t_find + (t_find - t_setup - t_el - t_newton)
     call neko_log%message(log_buf)
+    if (present(known)) then
+       write(log_buf, '(A,I0,A,I0)') &
+            'Points located by the caller (not searched): ', &
+            counts(3), ', searched: ', counts(1) + counts(2) - counts(3)
+       call neko_log%message(log_buf)
+    end if
     write(log_buf, '(A,I0,A,I0,A,F7.3,A)') &
          'Points located on their current rank: ', counts(1), &
          ', unresolved: ', counts(2), ' (', 100.0_dp * &
@@ -1846,6 +2035,7 @@ contains
     type(vector_t), intent(inout) :: interp_values
     real(kind=rp), intent(inout) :: field(this%nelv*this%Xh%lxyz)
     type(c_ptr), intent(in) :: field_d
+    real(kind=rp) :: recv_dummy(1)
     if (.not. this%all_points_local) then
        if (NEKO_BCKND_DEVICE .eq. 1) then
           call this%local_interp%evaluate_device(this%temp_local%x_d, &
@@ -1856,12 +2046,19 @@ contains
           call this%local_interp%evaluate(this%temp_local%x, &
                this%el_owner0_local, field, this%nelv)
        end if
-       interp_values%x = 0.0_rp
-       call this%glb_intrp_comm%sendrecv(this%temp_local%x, &
-            interp_values%x, this%n_points_local, this%n_points)
-       if (NEKO_BCKND_DEVICE .eq. 1 .and. this%n_points .gt. 0) then
-          call device_memcpy(interp_values%x, interp_values%x_d, &
-               this%n_points, HOST_TO_DEVICE, .false.)
+       ! With no points on this rank the (empty) vector has no storage, but
+       ! the rank must still take part in the point-to-point exchange.
+       if (this%n_points .gt. 0) then
+          interp_values%x = 0.0_rp
+          call this%glb_intrp_comm%sendrecv(this%temp_local%x, &
+               interp_values%x, this%n_points_local, this%n_points)
+          if (NEKO_BCKND_DEVICE .eq. 1) then
+             call device_memcpy(interp_values%x, interp_values%x_d, &
+                  this%n_points, HOST_TO_DEVICE, .false.)
+          end if
+       else
+          call this%glb_intrp_comm%sendrecv(this%temp_local%x, recv_dummy, &
+               this%n_points_local, 0)
        end if
     else
        if (NEKO_BCKND_DEVICE .eq. 1) then

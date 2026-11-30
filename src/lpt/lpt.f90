@@ -200,6 +200,7 @@ contains
     character(len=:), allocatable :: restart_file
     logical :: restarting
     logical :: local_first
+    logical :: prev_element
 
     call this%free()
 
@@ -227,7 +228,10 @@ contains
     end select
     call json_get_or_default(json, "migration_local_first", local_first, &
          .true.)
-    call this%migration%init(this%lag_len, migration_strategy_id, local_first)
+    call json_get_or_default(json, "migration_previous_element", &
+         prev_element, .true.)
+    call this%migration%init(this%lag_len, migration_strategy_id, &
+         local_first, prev_element)
 
     call json_get(json, "inertia", this%inertia)
 
@@ -1115,6 +1119,9 @@ contains
     end if
     if (allocated(this%seed_params)) deallocate(this%seed_params)
 
+    ! The restored particles replace the current ones: drop the
+    ! previous-element cache (it is not part of the checkpoint).
+    call this%migration%invalidate_cache()
     n = size(this%chkp_ids%buf)
     call this%particles%free()
     if (n .gt. 0) then

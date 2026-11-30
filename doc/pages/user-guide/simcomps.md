@@ -626,6 +626,15 @@ Optional fields for this simcomp are:
   interpolation `padding` of, a face shared by two ranks stays on its current
   rank, whereas the global search may assign it to the neighbouring rank;
   both are valid owners under the same point validity criterion.
+- `migration_previous_element`: with `migration_local_first`, first try to
+  locate each particle in the element it occupied after the previous
+  migration (one Newton solve per particle) and only search the elements of
+  the rank for the particles that left their element. Defaults to `true`
+  (opt-in; it currently gives no measurable speed-up because the Newton
+  iteration in the previous element starts from the element centre).
+  A particle is kept in its previous element only if it lies inside it; for
+  a particle on (or within the interpolation `padding` of) a shared element
+  face, the element search may choose the neighbouring element instead.
 - `nonlinear_coefficient`: nonlinear drag coefficient for inertial particles.
   Defaults to `0.15`.
 - `nonlinear_exponent`: nonlinear drag exponent for inertial particles.
