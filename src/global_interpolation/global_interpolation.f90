@@ -163,6 +163,14 @@ module global_interpolation
      type(vector_t) :: temp_local, temp
      integer :: n_dof = -1
      type(vector_t) :: masked_field
+     !> Persistent workspace of find_local_points, sized by the number of
+     !! element candidates (capacity based: grows with 25 % headroom, never
+     !! shrinks, released by free()).
+     integer, allocatable :: ws_cand(:)
+     type(c_ptr) :: ws_cand_d = C_NULL_PTR
+     integer, allocatable :: ws_ncand(:)
+     type(vector_t) :: ws_x, ws_y, ws_z, ws_resx, ws_resy, ws_resz
+     type(matrix_t) :: ws_rst
 
    contains
      !> Initialize the global interpolation object from a JSON subdict
@@ -533,6 +541,19 @@ contains
     call this%temp_local%free()
     call this%temp%free()
     call this%masked_field%free()
+    if (allocated(this%ws_cand)) then
+       if (NEKO_BCKND_DEVICE .eq. 1) &
+            call device_unmap(this%ws_cand, this%ws_cand_d)
+       deallocate(this%ws_cand)
+    end if
+    if (allocated(this%ws_ncand)) deallocate(this%ws_ncand)
+    call this%ws_x%free()
+    call this%ws_y%free()
+    call this%ws_z%free()
+    call this%ws_resx%free()
+    call this%ws_resy%free()
+    call this%ws_resz%free()
+    call this%ws_rst%free()
     if (allocated(this%points_at_pe)) then
        do i = 0, this%pe_size-1
           call this%points_at_pe(i)%free()
@@ -1007,9 +1028,9 @@ contains
        call this%temp_local%init(this%n_points_local)
        call this%local_interp%init(this%Xh, this%rst_local, &
             this%n_points_local)
+       ! el_owner0_d is not used by the evaluation when all points are
+       ! local (el_owner0 == el_owner0_local), so it is not copied here.
        if (NEKO_BCKND_DEVICE .eq. 1) then
-          call device_memcpy(this%el_owner0, this%el_owner0_d, &
-               this%n_points, HOST_TO_DEVICE, sync = .false.)
           call device_map(this%el_owner0_local, this%el_owner0_local_d, &
                this%n_points_local)
           call device_memcpy(this%el_owner0_local, this%el_owner0_local_d, &
@@ -1103,104 +1124,141 @@ contains
     logical, intent(out), optional :: valid(n_points)
     real(kind=dp), intent(out), optional :: time_el_search
     real(kind=dp), intent(out), optional :: time_newton
-    type(vector_t) :: x_t
-    type(vector_t) :: y_t
-    type(vector_t) :: z_t
-    type(matrix_t) :: rst_local_cand
-    type(vector_t) :: resx
-    type(vector_t) :: resy
-    type(vector_t) :: resz
-    type(c_ptr) :: el_cands_d
     type(stack_i4_t), target :: all_el_candidates
-    integer, allocatable :: n_el_cands(:)
     integer, contiguous, pointer :: el_cands(:)
-    integer :: i, j, ii, n_point_cand
+    integer :: i, j, ii, n_point_cand, cap
     real(kind=dp) :: time0, time1, time2
 
-    el_cands_d = C_NULL_PTR
     time0 = MPI_Wtime()
 
-    call all_el_candidates%init()
-    allocate(n_el_cands(n_points))
-    !> Find element candidates at this rank
-    call this%el_finder%find_batch(xyz, n_points, &
-         all_el_candidates, n_el_cands)
+    if (allocated(this%ws_ncand)) then
+       if (size(this%ws_ncand) .lt. n_points) deallocate(this%ws_ncand)
+    end if
+    if (.not. allocated(this%ws_ncand)) &
+         allocate(this%ws_ncand(max(1, n_points + n_points / 4)))
 
-    n_point_cand = all_el_candidates%size()
+    !> Find element candidates at this rank, into the persistent candidate
+    !! array ws_cand (also on the device for device backends)
+    select type (el_find => this%el_finder)
+    type is (cartesian_el_finder_t)
+       call el_find%find_batch_array(xyz, n_points, this%ws_ncand, &
+            this%ws_cand, this%ws_cand_d, n_point_cand)
+    class default
+       call all_el_candidates%init()
+       call this%el_finder%find_batch(xyz, n_points, &
+            all_el_candidates, this%ws_ncand)
+       n_point_cand = all_el_candidates%size()
+       if (allocated(this%ws_cand)) then
+          if (size(this%ws_cand) .lt. n_point_cand) then
+             if (NEKO_BCKND_DEVICE .eq. 1) &
+                  call device_unmap(this%ws_cand, this%ws_cand_d)
+             deallocate(this%ws_cand)
+          end if
+       end if
+       if (.not. allocated(this%ws_cand)) then
+          allocate(this%ws_cand(max(1, n_point_cand + n_point_cand / 4)))
+          if (NEKO_BCKND_DEVICE .eq. 1) call device_map(this%ws_cand, &
+               this%ws_cand_d, size(this%ws_cand))
+       end if
+       if (n_point_cand .gt. 0) then
+          el_cands => all_el_candidates%array()
+          this%ws_cand(1:n_point_cand) = el_cands(1:n_point_cand)
+          if (NEKO_BCKND_DEVICE .eq. 1) then
+             call device_memcpy(this%ws_cand, this%ws_cand_d, n_point_cand, &
+                  HOST_TO_DEVICE, .false.)
+          end if
+       end if
+       call all_el_candidates%free()
+    end select
+
     if (n_point_cand .gt. 1e8) then
        print *, 'Warning, many point candidates on rank', this%pe_rank, &
             'cands:', n_point_cand, &
             'Consider increasing number of ranks'
     end if
-    call x_t%init(n_point_cand)
-    call y_t%init(n_point_cand)
-    call z_t%init(n_point_cand)
+
+    ! Persistent candidate workspaces (capacity based, never shrink)
+    if (this%ws_x%size() .lt. n_point_cand) then
+       cap = n_point_cand + n_point_cand / 4
+       call this%ws_x%init(cap)
+       call this%ws_y%init(cap)
+       call this%ws_z%init(cap)
+       call this%ws_resx%init(cap)
+       call this%ws_resy%init(cap)
+       call this%ws_resz%init(cap)
+       call this%ws_rst%init(3, cap)
+    end if
+
     ii = 0
     !> Copy xyz coords to each element candidate
     do i = 1 , n_points
-       do j = 1, n_el_cands(i)
+       do j = 1, this%ws_ncand(i)
           ii = ii + 1
-          x_t%x(ii) = xyz(1,i)
-          y_t%x(ii) = xyz(2,i)
-          z_t%x(ii) = xyz(3,i)
+          this%ws_x%x(ii) = xyz(1,i)
+          this%ws_y%x(ii) = xyz(2,i)
+          this%ws_z%x(ii) = xyz(3,i)
        end do
     end do
 
-    call rst_local_cand%init(3, n_point_cand)
-    call resx%init(n_point_cand)
-    call resy%init(n_point_cand)
-    call resz%init(n_point_cand)
     time1 = MPI_Wtime()
 
-    ! Find rst within all element candidates for target xyz (x_t, y_t, z_t)
-    el_cands => all_el_candidates%array()
-    if (NEKO_BCKND_DEVICE .eq. 1) then
-       call x_t%copy_from(HOST_TO_DEVICE,.false.)
-       call y_t%copy_from(HOST_TO_DEVICE,.false.)
-       call z_t%copy_from(HOST_TO_DEVICE,.false.)
-       call device_map(el_cands, el_cands_d, n_point_cand)
-       call device_memcpy(el_cands, el_cands_d, n_point_cand, &
-            HOST_TO_DEVICE, .true.)
+    ! Find rst within all element candidates for target xyz
+    if (NEKO_BCKND_DEVICE .eq. 1 .and. n_point_cand .gt. 0) then
+       call device_memcpy(this%ws_x%x, this%ws_x%x_d, n_point_cand, &
+            HOST_TO_DEVICE, .false.)
+       call device_memcpy(this%ws_y%x, this%ws_y%x_d, n_point_cand, &
+            HOST_TO_DEVICE, .false.)
+       call device_memcpy(this%ws_z%x, this%ws_z%x_d, n_point_cand, &
+            HOST_TO_DEVICE, .false.)
     end if
 
-    call this%rst_finder%find(rst_local_cand, &
-         x_t, y_t, z_t, &
-         el_cands, n_point_cand, &
-         resx, resy, resz)
-    if (NEKO_BCKND_DEVICE .eq. 1) then
-       call rst_local_cand%copy_from(DEVICE_TO_HOST,.false.)
-       call resx%copy_from(DEVICE_TO_HOST,.false.)
-       call resy%copy_from(DEVICE_TO_HOST,.false.)
-       call resz%copy_from(DEVICE_TO_HOST,.true.)
-       call device_unmap(el_cands, el_cands_d)
+    if (n_point_cand .gt. 0) then
+       call this%rst_finder%find(this%ws_rst, &
+            this%ws_x, this%ws_y, this%ws_z, &
+            this%ws_cand, n_point_cand, &
+            this%ws_resx, this%ws_resy, this%ws_resz)
+    end if
+    if (NEKO_BCKND_DEVICE .eq. 1 .and. n_point_cand .gt. 0) then
+       call device_memcpy(this%ws_rst%x, this%ws_rst%x_d, 3 * n_point_cand, &
+            DEVICE_TO_HOST, .false.)
+       call device_memcpy(this%ws_resx%x, this%ws_resx%x_d, n_point_cand, &
+            DEVICE_TO_HOST, .false.)
+       call device_memcpy(this%ws_resy%x, this%ws_resy%x_d, n_point_cand, &
+            DEVICE_TO_HOST, .false.)
+       call device_memcpy(this%ws_resz%x, this%ws_resz%x_d, n_point_cand, &
+            DEVICE_TO_HOST, .true.)
     end if
     time2 = MPI_Wtime()
 
     ! Choose the best candidate at this rank
-    ii = 0
-    do i = 1 , n_points
-       res(1,i) = 10.0
-       res(2,i) = 10.0
-       res(3,i) = 10.0
-       rst(1,i) = 10.0
-       rst(2,i) = 10.0
-       rst(3,i) = 10.0
-       el_owner0(i) = -1
-       do j = 1, n_el_cands(i)
-          ii = ii + 1
-          if (rst_cmp(rst(:, i), rst_local_cand%x(:, ii), &
-               res(:, i), [resx%x(ii), resy%x(ii), resz%x(ii)], &
-               this%padding)) then
-             rst(1, i) = rst_local_cand%x(1, ii)
-             rst(2, i) = rst_local_cand%x(2, ii)
-             rst(3, i) = rst_local_cand%x(3, ii)
-             res(1,i) = resx%x(ii)
-             res(2,i) = resy%x(ii)
-             res(3,i) = resz%x(ii)
-             el_owner0(i) = el_cands(ii)
-          end if
-       end do
-    end do
+    associate(rst_c => this%ws_rst%x, resx => this%ws_resx%x, &
+         resy => this%ws_resy%x, resz => this%ws_resz%x, &
+         cands => this%ws_cand)
+      ii = 0
+      do i = 1 , n_points
+         res(1,i) = 10.0
+         res(2,i) = 10.0
+         res(3,i) = 10.0
+         rst(1,i) = 10.0
+         rst(2,i) = 10.0
+         rst(3,i) = 10.0
+         el_owner0(i) = -1
+         do j = 1, this%ws_ncand(i)
+            ii = ii + 1
+            if (rst_cmp(rst(:, i), rst_c(:, ii), &
+                 res(:, i), [resx(ii), resy(ii), resz(ii)], &
+                 this%padding)) then
+               rst(1, i) = rst_c(1, ii)
+               rst(2, i) = rst_c(2, ii)
+               rst(3, i) = rst_c(3, ii)
+               res(1,i) = resx(ii)
+               res(2,i) = resy(ii)
+               res(3,i) = resz(ii)
+               el_owner0(i) = cands(ii)
+            end if
+         end do
+      end do
+    end associate
 
     if (present(valid)) then
        do i = 1, n_points
@@ -1212,17 +1270,6 @@ contains
     end if
     if (present(time_el_search)) time_el_search = time1 - time0
     if (present(time_newton)) time_newton = time2 - time1
-
-    nullify(el_cands)
-    call x_t%free()
-    call y_t%free()
-    call z_t%free()
-    call rst_local_cand%free()
-    call resx%free()
-    call resy%free()
-    call resz%free()
-    call all_el_candidates%free()
-    deallocate(n_el_cands)
 
   end subroutine global_interpolation_find_local_points
 
@@ -1401,11 +1448,16 @@ contains
     integer, allocatable :: unres_idx(:), pe_sub(:), el_sub(:)
     integer :: i, k, n_unres, ierr
     integer :: counts(2)
-    real(kind=dp) :: t0, t1, t2, t3
+    real(kind=dp) :: t0, t1, t2, t3, t_setup, t_find, t_class
+    real(kind=dp) :: t_pack
+    real(kind=dp) :: t_el, t_newton
     logical, allocatable :: valid(:)
-    character(len=LOG_SIZE) :: log_buf
+    character(len=8000) :: log_buf
 
     t0 = MPI_Wtime()
+    call neko_log%section('Global Interpolation')
+    write(log_buf, '(A)') 'Global interpolation, finding points (local first)'
+    call neko_log%message(log_buf)
     call this%free_points()
     call this%free_points_local()
     this%n_points = n_points
@@ -1417,24 +1469,38 @@ contains
     end do
 
     ! 1. Local location of all points (no communication)
+    t_setup = MPI_Wtime()
     allocate(res(3, n_points), valid(n_points))
     call this%find_local_points(this%xyz, n_points, this%el_owner0, &
-         this%rst, res, valid)
+         this%rst, res, valid, time_el_search = t_el, time_newton = t_newton)
+    t_find = MPI_Wtime()
+    ! Classification (host; the candidate results are on the host already):
+    ! a point is accepted if valid and its residual is small.
     n_unres = 0
     do i = 1, n_points
-       if (.not. lf_accept(i)) n_unres = n_unres + 1
-    end do
-    allocate(unres_idx(n_unres))
-    k = 0
-    do i = 1, n_points
-       if (lf_accept(i)) then
+       if (valid(i)) then
+          valid(i) = norm2(real(res(:, i), xp)) .le. this%tolerance * &
+               max(1.0_xp, norm2(real(this%xyz(:, i), xp)))
+       end if
+       if (valid(i)) then
           this%pe_owner(i) = this%pe_rank
        else
-          k = k + 1
-          unres_idx(k) = i
+          n_unres = n_unres + 1
        end if
     end do
+    ! Stable compaction of the unresolved point indices
+    allocate(unres_idx(n_unres))
+    if (n_unres .gt. 0) then
+       k = 0
+       do i = 1, n_points
+          if (.not. valid(i)) then
+             k = k + 1
+             unres_idx(k) = i
+          end if
+       end do
+    end if
     deallocate(res, valid)
+    t_class = MPI_Wtime()
 
     ! 2. Global number of locally resolved / unresolved points
     counts(1) = n_points - n_unres
@@ -1442,6 +1508,31 @@ contains
     call MPI_Allreduce(MPI_IN_PLACE, counts, 2, MPI_INTEGER, MPI_SUM, &
          this%comm, ierr)
     t1 = MPI_Wtime()
+    t_pack = 0.0_dp
+
+    write(log_buf, '(A,E15.7)') &
+         'Element candidates found, now time for finding rst, time ' // &
+         'since start of find_points (s):', t_setup - t0 + t_el
+    call neko_log%message(log_buf)
+    write(log_buf, '(A,E15.7)') &
+         'Found rst with Newton iteration, time (s):', t_newton
+    call neko_log%message(log_buf)
+    write(log_buf, '(A)') &
+         'Checking validity of points and choosing best candidates.'
+    call neko_log%message(log_buf)
+    write(log_buf, '(A,E15.7)') &
+         'Chose best candidates and classified points, time (s):', &
+         t_class - t_find + (t_find - t_setup - t_el - t_newton)
+    call neko_log%message(log_buf)
+    write(log_buf, '(A,I0,A,I0,A,F7.3,A)') &
+         'Points located on their current rank: ', counts(1), &
+         ', unresolved: ', counts(2), ' (', 100.0_dp * &
+         real(counts(2), dp) / real(max(1, counts(1) + counts(2)), dp), ' %)'
+    call neko_log%message(log_buf)
+    write(log_buf, '(A,E15.7)') &
+         'Local point location done, time since start of find_points (s):', &
+         t1 - t0
+    call neko_log%message(log_buf)
 
     if (counts(2) .eq. 0) then
        ! 3. Every point is owned by this rank, in input order. Build the
@@ -1450,9 +1541,8 @@ contains
        do i = 0, this%pe_size - 1
           call this%points_at_pe(i)%clear()
        end do
-       do i = 1, n_points
-          call this%points_at_pe(this%pe_rank)%push(i)
-       end do
+       call this%points_at_pe(this%pe_rank)%push_array( &
+            [(i, i = 1, n_points)])
        this%n_points_pe = 0
        this%n_points_pe(this%pe_rank) = n_points
        this%n_points_pe_local = this%n_points_pe
@@ -1472,15 +1562,17 @@ contains
        call global_interpolation_finalize_points(this, .true.)
     else
        ! 4. Global fallback for the unresolved subset (collective)
-       call neko_log%section('Global Interpolation')
+       write(log_buf, '(A)') &
+            'Global search for the unresolved points'
+       call neko_log%message(log_buf)
        allocate(xyz_sub(3, n_unres), rst_sub(3, n_unres))
        allocate(pe_sub(n_unres), el_sub(n_unres))
        do k = 1, n_unres
           xyz_sub(:, k) = this%xyz(:, unres_idx(k))
        end do
+       t_pack = MPI_Wtime() - t1
        call global_interpolation_resolve_owners(this, xyz_sub, n_unres, &
-            pe_sub, el_sub, rst_sub, real(t1, rp))
-       call neko_log%end_section()
+            pe_sub, el_sub, rst_sub, real(t0, rp))
        t2 = MPI_Wtime()
 
        do k = 1, n_unres
@@ -1496,23 +1588,27 @@ contains
     deallocate(unres_idx)
     t3 = MPI_Wtime()
 
-    write(log_buf, '(A,I0,A,I0)') 'Local-first find: local ', &
-         counts(1), ', unresolved ', counts(2)
+    if (counts(2) .eq. 0) then
+       write(log_buf, '(A)') &
+            'No unresolved points, global search skipped.'
+       call neko_log%message(log_buf)
+    else
+       write(log_buf, '(A,E15.7)') &
+            'Packed unresolved points, time (s):', t_pack
+       call neko_log%message(log_buf)
+       write(log_buf, '(A,E15.7)') &
+            'Global search for unresolved points, time (s):', t2 - t1
+       call neko_log%message(log_buf)
+    end if
+    write(log_buf, '(A,E15.7)') &
+         'Merged local and global results, time (s):', t3 - t2
     call neko_log%message(log_buf)
-    write(log_buf, '(A,4(1X,E11.4))') ' t loc/fallb/merge/tot (s):', &
-         t1 - t0, t2 - t1, t3 - t2, t3 - t0
+    write(log_buf, '(A,E15.7)') 'Global interpolation find points ' // &
+         'done, time (s):', t3 - t0
     call neko_log%message(log_buf)
+    call neko_log%end_section()
+    call neko_log%newline()
 
-  contains
-
-    !> Local acceptance criterion of point i (see above).
-    logical function lf_accept(i)
-      integer, intent(in) :: i
-      lf_accept = valid(i)
-      if (.not. lf_accept) return
-      lf_accept = norm2(real(res(:, i), xp)) .le. this%tolerance * &
-           max(1.0_xp, norm2(real(this%xyz(:, i), xp)))
-    end function lf_accept
 
   end subroutine global_interpolation_find_local_first
 

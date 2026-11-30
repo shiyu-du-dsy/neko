@@ -136,4 +136,43 @@ subroutine test_stack_i4_clear
 
 end subroutine test_stack_i4_clear
 
+!> Verifies that push_array appends a block in order, grows the storage
+!! once (to the next power of two) and matches element-wise pushes.
+@test
+subroutine test_stack_i4_push_array
+  use pfunit
+  use stack
+  implicit none
+  type(stack_i4_t) :: s
+  integer :: i
+  integer, pointer :: dp(:)
+
+  call s%init()
+  call s%push(-1)
+  call s%push_array([(i, i = 1, 100)])
+  @assertEqual(101, s%size())
+  @assertEqual(128, s%size_, message='Unexpected capacity')
+  dp => s%array()
+  @assertEqual(-1, dp(1))
+  do i = 1, 100
+     @assertEqual(i, dp(i + 1))
+  end do
+
+  ! Empty blocks are a no-op, blocks within capacity do not reallocate
+  call s%push_array([integer ::])
+  @assertEqual(101, s%size())
+  call s%push_array([200, 201])
+  @assertEqual(103, s%size())
+  @assertEqual(128, s%size_, message='Unnecessary reallocation')
+  dp => s%array()
+  @assertEqual(201, dp(103))
+
+  call s%clear()
+  call s%push_array([7])
+  @assertEqual(1, s%size())
+  dp => s%array()
+  @assertEqual(7, dp(1))
+  call s%free()
+end subroutine test_stack_i4_push_array
+
 end module test_stack_i4

@@ -57,6 +57,9 @@ module legendre_rst_finder
      integer :: nelv = 0
      real(kind=rp) :: tol = NEKO_EPS
      integer :: max_iter = 10
+     !> Persistent convergence flags for the device Newton iteration
+     !! (capacity-based, grows with 25 % headroom, never shrinks).
+     type(vector_t) :: conv_pts
    contains
      procedure, pass(this) :: init => legendre_rst_finder_init
      procedure, pass(this) :: free => legendre_rst_finder_free
@@ -123,6 +126,7 @@ contains
     call this%x_hat%free()
     call this%y_hat%free()
     call this%z_hat%free()
+    call this%conv_pts%free()
 
     this%Xh => Null()
 
@@ -188,14 +192,16 @@ contains
     type(c_ptr), intent(in) :: el_list
     type(c_ptr), intent(inout) :: resx, resy, resz
     integer, intent(in) :: n_pts
-    type(vector_t) :: conv_pts
     integer :: iter
     logical :: converged
     real(kind=rp) :: conv_sum
 
     if (n_pts .eq. 0) return
 
-    call conv_pts%init(n_pts)
+    if (this%conv_pts%size() .lt. n_pts) then
+       call this%conv_pts%init(n_pts + n_pts / 4)
+    end if
+    associate(conv_pts => this%conv_pts)
 
     conv_pts = 1.0_rp
 
@@ -216,7 +222,7 @@ contains
        if( iter .ge. this%max_iter) converged = .true.
     end do
 
-    call conv_pts%free()
+    end associate
   end subroutine find_rst_legendre_device
 
   !> Using the Legendre polynomials to find the rst coordinates.

@@ -68,12 +68,25 @@ module cartesian_el_finder
      integer, allocatable :: el_map_data(:)
      type(c_ptr) :: el_map_offset_d = C_NULL_PTR
      type(c_ptr) :: el_map_data_d = C_NULL_PTR
+     !> Persistent workspace for find_batch_array (capacity in points)
+     integer :: ws_cap = 0
+     integer, allocatable :: ws_offsets(:)
+     integer, allocatable :: ws_box(:)
+     type(c_ptr) :: ws_points_d = C_NULL_PTR
+     type(c_ptr) :: ws_box_d = C_NULL_PTR
+     type(c_ptr) :: ws_count_d = C_NULL_PTR
+     type(c_ptr) :: ws_offsets_d = C_NULL_PTR
    contains
      procedure, pass(this) :: init => cartesian_el_finder_init
      procedure, pass(this) :: free => cartesian_el_finder_free
      procedure, pass(this) :: find => cartesian_el_finder_find_candidates
      procedure, pass(this) :: find_batch => &
           cartesian_el_finder_find_candidates_batch
+     !> Same candidates as find_batch, returned as a flat array (and, on
+     !! device backends, also left on the device), using persistent
+     !! workspaces instead of a stack.
+     procedure, pass(this) :: find_batch_array => &
+          cartesian_el_finder_find_batch_array
      procedure, pass(this) :: compute_idx => cartesian_el_finder_compute_idx
      procedure, pass(this) :: compute_3idx => &
           cartesian_el_finder_compute_xyz_idxs
@@ -278,6 +291,8 @@ contains
     class(cartesian_el_finder_t), intent(inout) :: this
     integer :: i
 
+    call cartesian_el_finder_free_ws(this)
+
     if (allocated(this%el_map_offset)) then
        if (NEKO_BCKND_DEVICE .eq. 1 .and. &
             c_associated(this%el_map_offset_d)) then
@@ -299,6 +314,139 @@ contains
        deallocate(this%el_map)
     end if
   end subroutine cartesian_el_finder_free
+
+  !> Release the find_batch_array workspace.
+  subroutine cartesian_el_finder_free_ws(this)
+    class(cartesian_el_finder_t), intent(inout) :: this
+    if (c_associated(this%ws_points_d)) call device_free(this%ws_points_d)
+    if (c_associated(this%ws_box_d)) call device_free(this%ws_box_d)
+    if (c_associated(this%ws_count_d)) call device_free(this%ws_count_d)
+    if (c_associated(this%ws_offsets_d)) call device_free(this%ws_offsets_d)
+    if (allocated(this%ws_offsets)) deallocate(this%ws_offsets)
+    if (allocated(this%ws_box)) deallocate(this%ws_box)
+    this%ws_cap = 0
+  end subroutine cartesian_el_finder_free_ws
+
+  !> Make sure the find_batch_array workspace holds n points. Grows with
+  !! 25 % headroom, never shrinks.
+  subroutine cartesian_el_finder_reserve_ws(this, n)
+    class(cartesian_el_finder_t), intent(inout) :: this
+    integer, intent(in) :: n
+    integer :: cap
+    integer(c_size_t) :: isz, rsz
+
+    if (n .le. this%ws_cap) return
+    call cartesian_el_finder_free_ws(this)
+    cap = n + n / 4
+    allocate(this%ws_offsets(cap + 1))
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       isz = int(c_sizeof(cap), c_size_t)
+       rsz = int(storage_size(1.0_rp) / 8, c_size_t)
+       call device_alloc(this%ws_points_d, 3_c_size_t * int(cap, c_size_t) &
+            * rsz)
+       call device_alloc(this%ws_box_d, int(cap, c_size_t) * isz)
+       call device_alloc(this%ws_count_d, int(cap, c_size_t) * isz)
+       call device_alloc(this%ws_offsets_d, int(cap + 1, c_size_t) * isz)
+    else
+       allocate(this%ws_box(cap))
+    end if
+    this%ws_cap = cap
+  end subroutine cartesian_el_finder_reserve_ws
+
+  !> Find the element candidates of a batch of points (same candidates and
+  !! order as find_batch) and return them in a flat array.
+  !! @param points Point coordinates (host), (3, n_points).
+  !! @param n_points Number of points.
+  !! @param n_el_cands Number of candidates of each point.
+  !! @param cand Candidate elements (0-based) in cand(1:n_cand); grown as
+  !! needed (25 % headroom), never shrunk. On device backends it is mapped
+  !! to cand_d, which also holds the candidates on return.
+  !! @param cand_d Device pointer of cand (device backends).
+  !! @param n_cand Total number of candidates.
+  subroutine cartesian_el_finder_find_batch_array(this, points, n_points, &
+       n_el_cands, cand, cand_d, n_cand)
+    class(cartesian_el_finder_t), intent(inout) :: this
+    integer, intent(in) :: n_points
+    real(kind=rp), intent(in), target :: points(3, n_points)
+    integer, intent(inout), target :: n_el_cands(n_points)
+    integer, allocatable, target, intent(inout) :: cand(:)
+    type(c_ptr), intent(inout) :: cand_d
+    integer, intent(out) :: n_cand
+    integer :: i, j, k, idx, idx3(3)
+    integer, pointer :: el_cands(:)
+    type(c_ptr) :: points_h
+
+    n_cand = 0
+    if (n_points .eq. 0) return
+    call cartesian_el_finder_reserve_ws(this, n_points)
+
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       points_h = c_loc(points)
+       call device_memcpy(points_h, this%ws_points_d, &
+            3_c_size_t * int(n_points, c_size_t) * c_sizeof(points(1,1)), &
+            HOST_TO_DEVICE, .false.)
+       call device_cartesian_el_finder_count(this%ws_points_d, &
+            this%el_map_offset_d, this%ws_box_d, this%ws_count_d, &
+            this%min_x, this%min_y, this%min_z, &
+            this%x_res, this%y_res, this%z_res, this%n_boxes, n_points)
+       call device_memcpy(n_el_cands, this%ws_count_d, n_points, &
+            DEVICE_TO_HOST, .true.)
+    else
+       do i = 1, n_points
+          idx3 = this%compute_3idx(real(points(1,i), rp), &
+               real(points(2,i), rp), real(points(3,i), rp))
+          if (idx3(1) .ge. 1 .and. idx3(1) .le. this%n_boxes .and. &
+               idx3(2) .ge. 1 .and. idx3(2) .le. this%n_boxes .and. &
+               idx3(3) .ge. 1 .and. idx3(3) .le. this%n_boxes) then
+             idx = this%compute_idx(real(points(1,i), rp), &
+                  real(points(2,i), rp), real(points(3,i), rp))
+             this%ws_box(i) = idx
+             n_el_cands(i) = this%el_map(idx)%size()
+          else
+             this%ws_box(i) = 0
+             n_el_cands(i) = 0
+          end if
+       end do
+    end if
+
+    this%ws_offsets(1) = 0
+    do i = 1, n_points
+       this%ws_offsets(i+1) = this%ws_offsets(i) + n_el_cands(i)
+    end do
+    n_cand = this%ws_offsets(n_points + 1)
+    if (n_cand .eq. 0) return
+
+    ! Grow the caller's candidate array (and its device mapping) if needed
+    if (allocated(cand)) then
+       if (size(cand) .lt. n_cand) then
+          if (NEKO_BCKND_DEVICE .eq. 1) call device_unmap(cand, cand_d)
+          deallocate(cand)
+       end if
+    end if
+    if (.not. allocated(cand)) then
+       allocate(cand(n_cand + n_cand / 4))
+       if (NEKO_BCKND_DEVICE .eq. 1) call device_map(cand, cand_d, size(cand))
+    end if
+
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       call device_memcpy(this%ws_offsets, this%ws_offsets_d, n_points + 1, &
+            HOST_TO_DEVICE, .false.)
+       call device_cartesian_el_finder_fill(this%ws_box_d, &
+            this%ws_offsets_d, this%el_map_offset_d, this%el_map_data_d, &
+            cand_d, n_points)
+       call device_memcpy(cand, cand_d, n_cand, DEVICE_TO_HOST, .true.)
+    else
+       k = 0
+       do i = 1, n_points
+          if (this%ws_box(i) .eq. 0) cycle
+          el_cands => this%el_map(this%ws_box(i))%array()
+          do j = 1, n_el_cands(i)
+             k = k + 1
+             cand(k) = el_cands(j) - 1 ! zero-based element index
+          end do
+       end do
+    end if
+  end subroutine cartesian_el_finder_find_batch_array
 
   function cartesian_el_finder_compute_idx(this, x, y, z) result(idx)
     class(cartesian_el_finder_t), intent(in) :: this

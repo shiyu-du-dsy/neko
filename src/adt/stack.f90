@@ -78,6 +78,8 @@ module stack
    contains
      procedure, public, pass(this) :: pop => stack_i4_pop
      procedure, public, pass(this) :: array => stack_i4_data
+     !> Push a block of integers (grows the storage at most once)
+     procedure, public, pass(this) :: push_array => stack_i4_push_array
   end type stack_i4_t
 
   !> Integer*8 based stack
@@ -458,6 +460,45 @@ contains
     end select
     this%top_ = this%top_ - 1
   end function stack_i4_pop
+
+  !> Push a block of integers onto the stack. Equivalent to pushing the
+  !! values one by one, but the storage grows (by doubling) at most once.
+  !! @param values Values to push, in order.
+  subroutine stack_i4_push_array(this, values)
+    class(stack_i4_t), target, intent(inout) :: this
+    integer, intent(in) :: values(:)
+    integer, allocatable :: tmp(:)
+    integer :: n, new_size
+
+    n = size(values)
+    if (n .eq. 0) return
+    if (.not. allocated(this%data)) call this%init()
+
+    if (this%top_ + n .gt. this%size_) then
+       new_size = max(this%size_, 1)
+       do while (new_size .lt. this%top_ + n)
+          new_size = ishft(new_size, 1)
+       end do
+       allocate(tmp(new_size))
+       select type (sdp => this%data)
+       type is (integer)
+          tmp(1:this%top_) = sdp(1:this%top_)
+       class default
+          call neko_error('Invalid data type (i4 push_array)')
+       end select
+       deallocate(this%data)
+       call move_alloc(tmp, this%data)
+       this%size_ = new_size
+    end if
+
+    select type (sdp => this%data)
+    type is (integer)
+       sdp(this%top_ + 1:this%top_ + n) = values
+    class default
+       call neko_error('Invalid data type (i4 push_array)')
+    end select
+    this%top_ = this%top_ + n
+  end subroutine stack_i4_push_array
 
   !> Return a pointer to the internal integer array
   function stack_i4_data(this) result(data)
