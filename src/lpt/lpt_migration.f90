@@ -32,15 +32,22 @@
 !
 !> Particle redistribution support for LPT.
 module lpt_migrate
-  use num_types, only : rp
+  use num_types, only : rp, dp
   use global_interpolation, only : global_interpolation_t
   use glb_intrp_comm, only : glb_intrp_comm_t
   use lpt_periodic_bc, only : lpt_periodic_bc_t
   use comm, only : NEKO_COMM, MPI_REAL_PRECISION, pe_rank, pe_size
   use mpi_f08, only : MPI_Allreduce, MPI_Bcast, MPI_INTEGER, MPI_Scatterv, &
-       MPI_SUM
+       MPI_SUM, MPI_IN_PLACE, MPI_Wtime
   use vector, only : vector_t
-  use device, only : HOST_TO_DEVICE, DEVICE_TO_HOST
+  use device, only : HOST_TO_DEVICE, DEVICE_TO_HOST, device_map, &
+       device_unmap, device_memcpy, device_sync
+  use device_math, only : device_masked_gather_copy_0, &
+       device_masked_scatter_copy_0
+  use neko_config, only : NEKO_BCKND_DEVICE
+  use stack, only : stack_i4_t
+  use logger, only : neko_log, LOG_SIZE
+  use, intrinsic :: iso_c_binding, only : c_ptr, C_NULL_PTR
   use scratch_registry, only : neko_scratch_registry
   use particles, only : particles_t
   use profiler, only : profiler_start_region, profiler_end_region
@@ -49,6 +56,41 @@ module lpt_migrate
 
   integer, public, parameter :: LPT_MIGRATE_TO_OWNER = 1
   integer, public, parameter :: LPT_MIGRATE_NONE = 2
+
+  !> Redistribution plan for one migration step, derived from the rank maps
+  !! of the point search. The particles of this rank are split into
+  !! retained (stay here), outgoing (owned by another rank) and incoming
+  !! (owned here, coming from another rank) particles; particles not found
+  !! on any rank are dropped. The new local order is the local point order
+  !! of global_interpolation_t: incoming from lower ranks, retained (in their
+  !! old relative order), incoming from higher ranks.
+  !! Index lists follow the masked-copy convention: list(0) holds the count,
+  !! list(1:count) are 1-based indices.
+  type :: lpt_migration_plan_t
+     integer :: n_old = 0, n_new = 0
+     integer :: n_ret = 0, n_out = 0, n_in = 0
+     !> Old indices of retained particles and their new positions.
+     integer, allocatable :: src_ret(:), dst_ret(:)
+     !> Old indices of outgoing particles, packed by destination rank.
+     integer, allocatable :: src_out(:)
+     !> New positions of incoming particles, packed by source rank.
+     integer, allocatable :: dst_in(:)
+     type(c_ptr) :: src_ret_d = C_NULL_PTR, dst_ret_d = C_NULL_PTR
+     type(c_ptr) :: src_out_d = C_NULL_PTR, dst_in_d = C_NULL_PTR
+     !> Point-to-point exchange of the packed outgoing/incoming buffers
+     !! (no self-communication).
+     type(glb_intrp_comm_t) :: comm
+     logical :: comm_init = .false.
+     !> Staging vectors (device + host), sized max(1, count).
+     type(vector_t) :: st_ret, st_out, st_in
+     real(kind=dp) :: t_pack = 0.0_dp, t_comm = 0.0_dp, t_merge = 0.0_dp
+   contains
+     procedure, pass(this) :: init => plan_init
+     procedure, pass(this) :: migrate_vector => plan_migrate_vector
+     procedure, pass(this) :: migrate_ids => plan_migrate_ids
+     procedure, pass(this) :: finish => plan_finish
+     procedure, pass(this) :: free => plan_free
+  end type lpt_migration_plan_t
 
   type, public :: lpt_migrate_t
      integer :: lag_len = 0
@@ -65,8 +107,6 @@ module lpt_migrate
      procedure, private, pass(this) :: distribute_particle_ids
      procedure, private, pass(this) :: distribute_particle_scalar
      procedure, private, pass(this) :: localize_global_interpolation
-     procedure, private, pass(this) :: migrate_particle_ids
-     procedure, private, pass(this) :: migrate_particle_scalar
   end type lpt_migrate_t
 
 contains
@@ -155,24 +195,13 @@ contains
     logical, intent(in) :: inertia
     type(particles_t), intent(inout) :: particles
 
-    type(glb_intrp_comm_t) :: migrate_comm
-    integer :: n_particles_old
-    integer :: n_particles_local
-    integer, allocatable :: particle_ids_local(:)
-    type(vector_t), pointer :: x_local, y_local, z_local
-    type(vector_t), pointer :: u_local, v_local, w_local
-    type(vector_t), pointer :: acc_xlocal, acc_ylocal, acc_zlocal
-    type(vector_t), pointer :: d_local, rho_local
-    type(vector_t), pointer :: u_lag_local, v_lag_local, w_lag_local
-    type(vector_t), pointer :: u_laglag_local, v_laglag_local, w_laglag_local
-    type(vector_t), pointer :: acc_xlag_local, acc_ylag_local, acc_zlag_local
-    type(vector_t), pointer :: acc_xlaglag_local, &
-         acc_ylaglag_local, acc_zlaglag_local
+    type(lpt_migration_plan_t) :: plan
     integer :: ierr
     integer :: rank
     logical :: migration_needed
-    integer :: ind_basic(9)
-    integer :: ind_inertia(14)
+    integer :: counts(5)
+    real(kind=dp) :: t0
+    character(len=LOG_SIZE) :: log_buf
 
     associate( &
          x => particles%x, y => particles%y, z => particles%z, &
@@ -204,10 +233,9 @@ contains
          return
       end if
 
-      n_particles_old = n
       ! Particles are expected to stay on their owning rank between steps,
       ! so locate them locally first. The resulting rank maps follow the
-      ! same contract as find_points, so the migration below is unchanged.
+      ! same contract as find_points.
       call profiler_start_region('LPT_locate_particles')
       if (this%local_first) then
          call global_interp%find_points_local_first(x%x, y%x, z%x, n)
@@ -215,8 +243,8 @@ contains
          call global_interp%find_points(x%x, y%x, z%x, n)
       end if
       call profiler_end_region('LPT_locate_particles')
-      n_particles_local = global_interp%n_points_local
 
+      t0 = MPI_Wtime()
       migration_needed = .false.
       do rank = 0, global_interp%pe_size - 1
          if (rank .ne. pe_rank) then
@@ -226,151 +254,66 @@ contains
                  global_interp%n_points_pe_local(rank) .gt. 0
          end if
       end do
-      if (.not. migration_needed .and. n_particles_local .eq. n) then
+
+      ! counts: n, retained, outgoing, incoming, lost (not found anywhere)
+      if (.not. migration_needed .and. &
+           global_interp%n_points_local .eq. n) then
+         ! Nothing enters or leaves this rank and the local point order is
+         ! the input order: particle arrays are left untouched.
+         counts = [n, n, 0, 0, 0]
          call this%localize_global_interpolation(global_interp, n)
-         call MPI_Allreduce(n, n_global, 1, MPI_INTEGER, MPI_SUM, NEKO_COMM, &
-              ierr)
-         return
+      else
+         ! Only this rank and its partners take this branch; the exchange
+         ! is point-to-point between them.
+         call profiler_start_region('LPT_migrate')
+         call plan%init(global_interp, n)
+         call plan%migrate_ids(particles%ids)
+         call plan%migrate_vector(x)
+         call plan%migrate_vector(y)
+         call plan%migrate_vector(z)
+         call plan%migrate_vector(u_lag)
+         call plan%migrate_vector(v_lag)
+         call plan%migrate_vector(w_lag)
+         call plan%migrate_vector(u_laglag)
+         call plan%migrate_vector(v_laglag)
+         call plan%migrate_vector(w_laglag)
+         if (inertia) then
+            call plan%migrate_vector(u)
+            call plan%migrate_vector(v)
+            call plan%migrate_vector(w)
+            call plan%migrate_vector(acc_x)
+            call plan%migrate_vector(acc_y)
+            call plan%migrate_vector(acc_z)
+            call plan%migrate_vector(d)
+            call plan%migrate_vector(rho)
+            call plan%migrate_vector(acc_xlag)
+            call plan%migrate_vector(acc_ylag)
+            call plan%migrate_vector(acc_zlag)
+            call plan%migrate_vector(acc_xlaglag)
+            call plan%migrate_vector(acc_ylaglag)
+            call plan%migrate_vector(acc_zlaglag)
+         end if
+         call plan%finish()
+         counts = [plan%n_old, plan%n_ret, plan%n_out, plan%n_in, &
+              plan%n_old - plan%n_ret - plan%n_out]
+         n = plan%n_new
+         call this%localize_global_interpolation(global_interp, n)
+         call profiler_end_region('LPT_migrate')
       end if
 
-      allocate(particle_ids_local(n_particles_local))
-      particle_ids_local = 0
-      call neko_scratch_registry%request_vector(x_local, ind_basic(1), &
-           n_particles_local, .false.)
-      call neko_scratch_registry%request_vector(y_local, ind_basic(2), &
-           n_particles_local, .false.)
-      call neko_scratch_registry%request_vector(z_local, ind_basic(3), &
-           n_particles_local, .false.)
-      call neko_scratch_registry%request_vector(u_lag_local, ind_basic(4), &
-           n_particles_local, .false.)
-      call neko_scratch_registry%request_vector(v_lag_local, ind_basic(5), &
-           n_particles_local, .false.)
-      call neko_scratch_registry%request_vector(w_lag_local, ind_basic(6), &
-           n_particles_local, .false.)
-      call neko_scratch_registry%request_vector(u_laglag_local, ind_basic(7), &
-           n_particles_local, .false.)
-      call neko_scratch_registry%request_vector(v_laglag_local, ind_basic(8), &
-           n_particles_local, .false.)
-      call neko_scratch_registry%request_vector(w_laglag_local, ind_basic(9), &
-           n_particles_local, .false.)
-      if (inertia) then
-         call neko_scratch_registry%request_vector(u_local, ind_inertia(1), &
-              n_particles_local, .false.)
-         call neko_scratch_registry%request_vector(v_local, ind_inertia(2), &
-              n_particles_local, .false.)
-         call neko_scratch_registry%request_vector(w_local, ind_inertia(3), &
-              n_particles_local, .false.)
-         call neko_scratch_registry%request_vector(acc_xlocal, ind_inertia(4), &
-              n_particles_local, .false.)
-         call neko_scratch_registry%request_vector(acc_ylocal, ind_inertia(5), &
-              n_particles_local, .false.)
-         call neko_scratch_registry%request_vector(acc_zlocal, ind_inertia(6), &
-              n_particles_local, .false.)
-         call neko_scratch_registry%request_vector(d_local, ind_inertia(7), &
-              n_particles_local, .false.)
-         call neko_scratch_registry%request_vector(rho_local, ind_inertia(8), &
-              n_particles_local, .false.)
-         call neko_scratch_registry%request_vector(acc_xlag_local, &
-              ind_inertia(9), n_particles_local, .false.)
-         call neko_scratch_registry%request_vector(acc_ylag_local, &
-              ind_inertia(10), n_particles_local, .false.)
-         call neko_scratch_registry%request_vector(acc_zlag_local, &
-              ind_inertia(11), n_particles_local, .false.)
-         call neko_scratch_registry%request_vector(acc_xlaglag_local, &
-              ind_inertia(12), n_particles_local, .false.)
-         call neko_scratch_registry%request_vector(acc_ylaglag_local, &
-              ind_inertia(13), n_particles_local, .false.)
-         call neko_scratch_registry%request_vector(acc_zlaglag_local, &
-              ind_inertia(14), n_particles_local, .false.)
-      end if
-
-      call global_interp%init_redist_comm(migrate_comm)
-      call this%migrate_particle_ids(migrate_comm, particles%ids, &
-           n_particles_old, n_particles_local, particle_ids_local)
-      call this%migrate_particle_scalar(migrate_comm, x, n_particles_old, &
-           n_particles_local, x_local)
-      call this%migrate_particle_scalar(migrate_comm, y, n_particles_old, &
-           n_particles_local, y_local)
-      call this%migrate_particle_scalar(migrate_comm, z, n_particles_old, &
-           n_particles_local, z_local)
-      call this%migrate_particle_scalar(migrate_comm, u_lag, n_particles_old, &
-           n_particles_local, u_lag_local)
-      call this%migrate_particle_scalar(migrate_comm, v_lag, n_particles_old, &
-           n_particles_local, v_lag_local)
-      call this%migrate_particle_scalar(migrate_comm, w_lag, n_particles_old, &
-           n_particles_local, w_lag_local)
-      call this%migrate_particle_scalar(migrate_comm, u_laglag, n_particles_old, &
-           n_particles_local, u_laglag_local)
-      call this%migrate_particle_scalar(migrate_comm, v_laglag, n_particles_old, &
-           n_particles_local, v_laglag_local)
-      call this%migrate_particle_scalar(migrate_comm, w_laglag, n_particles_old, &
-           n_particles_local, w_laglag_local)
-      if (inertia) then
-         call this%migrate_particle_scalar(migrate_comm, u, n_particles_old, &
-              n_particles_local, u_local)
-         call this%migrate_particle_scalar(migrate_comm, v, n_particles_old, &
-              n_particles_local, v_local)
-         call this%migrate_particle_scalar(migrate_comm, w, n_particles_old, &
-              n_particles_local, w_local)
-         call this%migrate_particle_scalar(migrate_comm, acc_x, n_particles_old, &
-              n_particles_local, acc_xlocal)
-         call this%migrate_particle_scalar(migrate_comm, acc_y, n_particles_old, &
-              n_particles_local, acc_ylocal)
-         call this%migrate_particle_scalar(migrate_comm, acc_z, n_particles_old, &
-              n_particles_local, acc_zlocal)
-         call this%migrate_particle_scalar(migrate_comm, d, &
-              n_particles_old, n_particles_local, d_local)
-         call this%migrate_particle_scalar(migrate_comm, rho, &
-              n_particles_old, n_particles_local, rho_local)
-         call this%migrate_particle_scalar(migrate_comm, acc_xlag, &
-              n_particles_old, n_particles_local, acc_xlag_local)
-         call this%migrate_particle_scalar(migrate_comm, acc_ylag, &
-              n_particles_old, n_particles_local, acc_ylag_local)
-         call this%migrate_particle_scalar(migrate_comm, acc_zlag, &
-              n_particles_old, n_particles_local, acc_zlag_local)
-         call this%migrate_particle_scalar(migrate_comm, acc_xlaglag, &
-              n_particles_old, n_particles_local, acc_xlaglag_local)
-         call this%migrate_particle_scalar(migrate_comm, acc_ylaglag, &
-              n_particles_old, n_particles_local, acc_ylaglag_local)
-         call this%migrate_particle_scalar(migrate_comm, acc_zlaglag, &
-              n_particles_old, n_particles_local, acc_zlaglag_local)
-      end if
-      call migrate_comm%free()
-
-      n = n_particles_local
-      x = x_local
-      y = y_local
-      z = z_local
-      call move_alloc(particle_ids_local, particles%ids)
-      u_lag = u_lag_local
-      v_lag = v_lag_local
-      w_lag = w_lag_local
-      u_laglag = u_laglag_local
-      v_laglag = v_laglag_local
-      w_laglag = w_laglag_local
-      if (inertia) then
-         u = u_local
-         v = v_local
-         w = w_local
-         acc_x = acc_xlocal
-         acc_y = acc_ylocal
-         acc_z = acc_zlocal
-         d = d_local
-         rho = rho_local
-         acc_xlag = acc_xlag_local
-         acc_ylag = acc_ylag_local
-         acc_zlag = acc_zlag_local
-         acc_xlaglag = acc_xlaglag_local
-         acc_ylaglag = acc_ylaglag_local
-         acc_zlaglag = acc_zlaglag_local
-      end if
-
-      if (allocated(particle_ids_local)) deallocate(particle_ids_local)
-      call neko_scratch_registry%relinquish(ind_basic)
-      if (inertia) call neko_scratch_registry%relinquish(ind_inertia)
-
-      call this%localize_global_interpolation(global_interp, n)
-      call MPI_Allreduce(n, n_global, 1, MPI_INTEGER, MPI_SUM, NEKO_COMM, ierr)
+      ! One collective for the global particle count and the diagnostics
+      call MPI_Allreduce(MPI_IN_PLACE, counts, 5, MPI_INTEGER, MPI_SUM, &
+           NEKO_COMM, ierr)
+      n_global = counts(1) - counts(5)
+      write(log_buf, '(A,I0,A,I0,A,I0,A,I0)') 'LPT migration: retained ', &
+           counts(2), ', out ', counts(3), ', in ', counts(4), &
+           ', lost ', counts(5)
+      call neko_log%message(log_buf)
+      write(log_buf, '(A,4(1X,E11.4))') &
+           ' t pack/comm/merge/tot (s):', plan%t_pack, plan%t_comm, &
+           plan%t_merge, MPI_Wtime() - t0
+      call neko_log%message(log_buf)
+      call plan%free()
 
     end associate
 
@@ -631,74 +574,230 @@ contains
     global_interp%all_points_local = .true.
   end subroutine localize_global_interpolation
 
-  !> Exchange particle ids according to global-interpolation ownership data.
-  !! @param migrate_comm Redistribution communicator from interpolation.
-  !! @param ids_old Particle ids before migration.
-  !! @param n_particles_old Number of particles before migration.
-  !! @param n_local Number of particles after migration.
-  !! @param particle_ids_local Particle ids after migration.
-  subroutine migrate_particle_ids(this, migrate_comm, ids_old, &
-       n_particles_old, n_local, particle_ids_local)
-    class(lpt_migrate_t), intent(inout) :: this
-    type(glb_intrp_comm_t), intent(inout) :: migrate_comm
-    integer, allocatable, intent(in) :: ids_old(:)
-    integer, intent(in) :: n_particles_old
-    integer, intent(in) :: n_local
-    integer, allocatable, intent(inout) :: particle_ids_local(:)
-    real(kind=rp), allocatable :: sendbuf(:)
-    real(kind=rp), allocatable :: recvbuf(:)
-    integer :: n_sendbuf
-    integer :: n_recvbuf
+  !> Build the redistribution plan from the rank maps of the last point
+  !! search (points_at_pe, n_points_pe, n_points_pe_local, offsets).
+  !! No collective communication.
+  !! @param gi Interpolation object after find_points(_local_first).
+  !! @param n_old Number of particles on this rank before migration.
+  subroutine plan_init(this, gi, n_old)
+    class(lpt_migration_plan_t), intent(inout) :: this
+    type(global_interpolation_t), intent(inout) :: gi
+    integer, intent(in) :: n_old
+    type(stack_i4_t) :: send_pe, recv_pe
+    integer, pointer :: ids(:)
+    integer :: me, r, j, k, off
 
-    if (n_particles_old .eq. 0 .and. n_local .eq. 0) return
+    call this%free()
+    me = gi%pe_rank
+    this%n_old = n_old
+    this%n_new = gi%n_points_local
+    this%n_ret = gi%n_points_pe(me)
+    this%n_out = sum(gi%n_points_pe) - this%n_ret
+    this%n_in = this%n_new - this%n_ret
 
-    n_sendbuf = max(1, n_particles_old)
-    n_recvbuf = max(1, n_local)
-    allocate(sendbuf(n_sendbuf))
-    allocate(recvbuf(n_recvbuf))
-    sendbuf = 0.0_rp
-    recvbuf = 0.0_rp
-    if (n_particles_old .gt. 0) sendbuf = real(ids_old, rp)
-    call migrate_comm%sendrecv(sendbuf, recvbuf, n_sendbuf, n_recvbuf)
-    if (n_local .gt. 0) particle_ids_local = nint(recvbuf(1:n_local))
-    if (allocated(sendbuf)) deallocate(sendbuf)
-    if (allocated(recvbuf)) deallocate(recvbuf)
-  end subroutine migrate_particle_ids
+    allocate(this%src_ret(0:this%n_ret), this%dst_ret(0:this%n_ret))
+    allocate(this%src_out(0:this%n_out), this%dst_in(0:this%n_in))
+    this%src_ret(0) = this%n_ret
+    this%dst_ret(0) = this%n_ret
+    this%src_out(0) = this%n_out
+    this%dst_in(0) = this%n_in
 
-  !> Exchange one particle scalar according to interpolation ownership data.
-  !! @param migrate_comm Redistribution communicator from interpolation.
-  !! @param scalar_old Scalar values before migration.
-  !! @param n_particles_old Number of particles before migration.
-  !! @param n_local Number of particles after migration.
-  !! @param scalar_local Scalar values after migration.
-  subroutine migrate_particle_scalar(this, migrate_comm, scalar_old, &
-       n_particles_old, n_local, scalar_local)
-    class(lpt_migrate_t), intent(inout) :: this
-    type(glb_intrp_comm_t), intent(inout) :: migrate_comm
-    type(vector_t), intent(inout) :: scalar_old
-    integer, intent(in) :: n_particles_old
-    integer, intent(in) :: n_local
-    type(vector_t), intent(inout) :: scalar_local
-    real(kind=rp), allocatable :: sendbuf(:)
-    real(kind=rp), allocatable :: recvbuf(:)
-    integer :: n_sendbuf
-    integer :: n_recvbuf
+    ! Retained: ascending old index -> contiguous block in the new order
+    off = gi%n_points_offset_pe_local(me)
+    if (this%n_ret .gt. 0) then
+       ids => gi%points_at_pe(me)%array()
+       do k = 1, this%n_ret
+          this%src_ret(k) = ids(k)
+          this%dst_ret(k) = off + k
+       end do
+    end if
 
-    if (n_particles_old .eq. 0 .and. n_local .eq. 0) return
+    call send_pe%init()
+    call recv_pe%init()
+    call this%comm%init_dofs(gi%pe_size)
+    ! Outgoing: packed by destination rank
+    k = 0
+    do r = 0, gi%pe_size - 1
+       if (r .eq. me .or. gi%n_points_pe(r) .eq. 0) cycle
+       call send_pe%push(r)
+       ids => gi%points_at_pe(r)%array()
+       do j = 1, gi%n_points_pe(r)
+          k = k + 1
+          this%src_out(k) = ids(j)
+          call this%comm%send_dof(r)%push(k)
+       end do
+    end do
+    ! Incoming: packed by source rank, placed at that rank's local offset
+    k = 0
+    do r = 0, gi%pe_size - 1
+       if (r .eq. me .or. gi%n_points_pe_local(r) .eq. 0) cycle
+       call recv_pe%push(r)
+       do j = 1, gi%n_points_pe_local(r)
+          k = k + 1
+          this%dst_in(k) = gi%n_points_offset_pe_local(r) + j
+          call this%comm%recv_dof(r)%push(k)
+       end do
+    end do
+    call this%comm%init(send_pe, recv_pe, gi%comm)
+    this%comm_init = .true.
+    call send_pe%free()
+    call recv_pe%free()
 
-    n_sendbuf = max(1, n_particles_old)
-    n_recvbuf = max(1, n_local)
-    allocate(sendbuf(n_sendbuf))
-    allocate(recvbuf(n_recvbuf))
-    sendbuf = 0.0_rp
-    recvbuf = 0.0_rp
-    call scalar_old%copy_from(DEVICE_TO_HOST, .true.)
-    if (n_particles_old .gt. 0) sendbuf = scalar_old%x
-    call migrate_comm%sendrecv(sendbuf, recvbuf, n_sendbuf, n_recvbuf)
-    call scalar_local%copy_from(HOST_TO_DEVICE, .true.)
-    if (n_local .gt. 0) scalar_local = recvbuf(1:n_local)
-    if (allocated(sendbuf)) deallocate(sendbuf)
-    if (allocated(recvbuf)) deallocate(recvbuf)
-  end subroutine migrate_particle_scalar
+    ! Staging vectors (fully overwritten before use; vector_t offers no
+    ! public allocation without initialisation)
+    call this%st_ret%init(max(1, this%n_ret))
+    call this%st_out%init(max(1, this%n_out))
+    call this%st_in%init(max(1, this%n_in))
+
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       call plan_map_list(this%src_ret, this%src_ret_d)
+       call plan_map_list(this%dst_ret, this%dst_ret_d)
+       call plan_map_list(this%src_out, this%src_out_d)
+       call plan_map_list(this%dst_in, this%dst_in_d)
+    end if
+  end subroutine plan_init
+
+  !> Map an index list to the device and copy it there.
+  subroutine plan_map_list(list, list_d)
+    integer, allocatable, intent(inout) :: list(:)
+    type(c_ptr), intent(inout) :: list_d
+    call device_map(list, list_d, size(list))
+    call device_memcpy(list, list_d, size(list), HOST_TO_DEVICE, &
+         sync = .false.)
+  end subroutine plan_map_list
+
+  !> Redistribute one particle property according to the plan.
+  !! Retained values stay on the device (masked gather/scatter); only
+  !! outgoing values are copied to the host and only incoming values are
+  !! copied to the device. The vector is resized only if the particle count
+  !! changes.
+  subroutine plan_migrate_vector(this, v)
+    class(lpt_migration_plan_t), intent(inout) :: this
+    type(vector_t), intent(inout) :: v
+    real(kind=dp) :: t0, t1, t2
+    integer :: k
+
+    t0 = MPI_Wtime()
+    ! Pack: outgoing and retained values into the staging vectors
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       call device_masked_gather_copy_0(this%st_out%x_d, v%x_d, &
+            this%src_out_d, this%n_old, this%n_out)
+       call device_masked_gather_copy_0(this%st_ret%x_d, v%x_d, &
+            this%src_ret_d, this%n_old, this%n_ret)
+       if (this%n_out .gt. 0) then
+          call device_memcpy(this%st_out%x, this%st_out%x_d, this%n_out, &
+               DEVICE_TO_HOST, sync = .false.)
+       end if
+       ! Also orders all previous device work on the staging vectors
+       ! before the host writes to st_in below.
+       call device_sync()
+    else
+       do k = 1, this%n_out
+          this%st_out%x(k) = v%x(this%src_out(k))
+       end do
+       do k = 1, this%n_ret
+          this%st_ret%x(k) = v%x(this%src_ret(k))
+       end do
+    end if
+    t1 = MPI_Wtime()
+
+    ! Exchange outgoing/incoming values (point-to-point, partners only)
+    call this%comm%sendrecv(this%st_out%x, this%st_in%x, &
+         max(1, this%n_out), max(1, this%n_in))
+    t2 = MPI_Wtime()
+
+    ! Merge: resize if needed, then place retained and incoming values
+    if (v%size() .ne. this%n_new) call v%init(this%n_new)
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       call device_masked_scatter_copy_0(v%x_d, this%st_ret%x_d, &
+            this%dst_ret_d, this%n_new, this%n_ret)
+       if (this%n_in .gt. 0) then
+          call device_memcpy(this%st_in%x, this%st_in%x_d, this%n_in, &
+               HOST_TO_DEVICE, sync = .false.)
+       end if
+       call device_masked_scatter_copy_0(v%x_d, this%st_in%x_d, &
+            this%dst_in_d, this%n_new, this%n_in)
+    else
+       do k = 1, this%n_ret
+          v%x(this%dst_ret(k)) = this%st_ret%x(k)
+       end do
+       do k = 1, this%n_in
+          v%x(this%dst_in(k)) = this%st_in%x(k)
+       end do
+    end if
+
+    this%t_pack = this%t_pack + (t1 - t0)
+    this%t_comm = this%t_comm + (t2 - t1)
+    this%t_merge = this%t_merge + (MPI_Wtime() - t2)
+  end subroutine plan_migrate_vector
+
+  !> Redistribute the particle ids (host only) according to the plan.
+  !! Ids are exchanged as reals, as in the original implementation.
+  subroutine plan_migrate_ids(this, ids)
+    class(lpt_migration_plan_t), intent(inout) :: this
+    integer, allocatable, intent(inout) :: ids(:)
+    integer, allocatable :: new_ids(:)
+    real(kind=rp), allocatable :: sbuf(:), rbuf(:)
+    real(kind=dp) :: t0, t1, t2
+    integer :: k
+
+    t0 = MPI_Wtime()
+    allocate(new_ids(this%n_new), sbuf(max(1, this%n_out)), &
+         rbuf(max(1, this%n_in)))
+    do k = 1, this%n_out
+       sbuf(k) = real(ids(this%src_out(k)), rp)
+    end do
+    do k = 1, this%n_ret
+       new_ids(this%dst_ret(k)) = ids(this%src_ret(k))
+    end do
+    t1 = MPI_Wtime()
+    call this%comm%sendrecv(sbuf, rbuf, max(1, this%n_out), &
+         max(1, this%n_in))
+    t2 = MPI_Wtime()
+    do k = 1, this%n_in
+       new_ids(this%dst_in(k)) = nint(rbuf(k))
+    end do
+    call move_alloc(new_ids, ids)
+    this%t_pack = this%t_pack + (t1 - t0)
+    this%t_comm = this%t_comm + (t2 - t1)
+    this%t_merge = this%t_merge + (MPI_Wtime() - t2)
+  end subroutine plan_migrate_ids
+
+  !> Wait for the outstanding device work of the merge step.
+  subroutine plan_finish(this)
+    class(lpt_migration_plan_t), intent(inout) :: this
+    real(kind=dp) :: t0
+    t0 = MPI_Wtime()
+    if (NEKO_BCKND_DEVICE .eq. 1) call device_sync()
+    this%t_merge = this%t_merge + (MPI_Wtime() - t0)
+  end subroutine plan_finish
+
+  !> Release the plan.
+  subroutine plan_free(this)
+    class(lpt_migration_plan_t), intent(inout) :: this
+
+    if (NEKO_BCKND_DEVICE .eq. 1 .and. allocated(this%src_ret)) then
+       call device_sync()
+       call device_unmap(this%src_ret, this%src_ret_d)
+       call device_unmap(this%dst_ret, this%dst_ret_d)
+       call device_unmap(this%src_out, this%src_out_d)
+       call device_unmap(this%dst_in, this%dst_in_d)
+    end if
+    if (allocated(this%src_ret)) deallocate(this%src_ret)
+    if (allocated(this%dst_ret)) deallocate(this%dst_ret)
+    if (allocated(this%src_out)) deallocate(this%src_out)
+    if (allocated(this%dst_in)) deallocate(this%dst_in)
+    if (this%comm_init) call this%comm%free()
+    this%comm_init = .false.
+    call this%st_ret%free()
+    call this%st_out%free()
+    call this%st_in%free()
+    this%n_old = 0
+    this%n_new = 0
+    this%n_ret = 0
+    this%n_out = 0
+    this%n_in = 0
+  end subroutine plan_free
+
 
 end module lpt_migrate

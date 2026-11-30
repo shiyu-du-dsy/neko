@@ -171,9 +171,10 @@ contains
                this%periodic_shift_z3, this%periodic_len1, &
                this%periodic_len2, this%periodic_len3)
        end if
-       call lpt_periodic_bc_sync_from_device(x, y, z, u, v, w, u_lag, v_lag, &
-            w_lag, u_laglag, v_laglag, w_laglag, acc_xlag, acc_ylag, &
-            acc_zlag, acc_xlaglag, acc_ylaglag, acc_zlaglag)
+       ! Only the coordinates are needed on the host (point location). The
+       ! particle migration works on the device data, and output and
+       ! checkpointing synchronise the host themselves.
+       call lpt_periodic_bc_sync_from_device(x, y, z)
        return
     end if
 
