@@ -397,5 +397,74 @@ contains
     call glob_interp%free()
   end subroutine test_glob_interp_outside
 
+  !> Verifies that find_local_points locates the rank's own GLL nodes
+  !! (including nodes on element faces/edges/corners with several
+  !! candidates) with small residuals, picks the owning element for nodes
+  !! strictly inside an element, flags points without local candidates, and
+  !! handles zero points. It is called on rank 0 only, which also checks that
+  !! the routine does not rely on collective communication.
+  @test(npes=[2])
+  subroutine test_glob_interp_find_local(this)
+    class (test_glob_interp), intent(inout) :: this
+    type(space_t) :: Xh
+    type(mesh_t) :: msh
+    type(dofmap_t) :: dof
+    type(global_interpolation_t) :: glob_interp
+    integer, parameter :: LX = 4
+    integer, allocatable :: el(:)
+    real(kind=rp), allocatable :: xyz(:,:), rst(:,:), res(:,:)
+    logical, allocatable :: valid(:)
+    integer :: i, j, k, e, idx, n
+    real(kind=rp) :: test_tol
+
+    call test_glob_interp_gen_msh(msh)
+    call Xh%init(GLL, lx, lx, lx)
+    call dof%init(msh, Xh)
+    call glob_interp%init(dof)
+    test_tol = glob_interp%tolerance
+
+    if (pe_rank .eq. 0) then
+       ! Rank-local GLL nodes plus one point outside the domain
+       n = dof%size() + 1
+       allocate(xyz(3, n), rst(3, n), res(3, n), el(n), valid(n))
+       do i = 1, dof%size()
+          xyz(1, i) = dof%x%x(i,1,1,1)
+          xyz(2, i) = dof%y%x(i,1,1,1)
+          xyz(3, i) = dof%z%x(i,1,1,1)
+       end do
+       xyz(:, n) = [0.0_rp, 0.0_rp, 5.0_rp]
+
+       call glob_interp%find_local_points(xyz, n, el, rst, res, valid)
+
+       do i = 1, dof%size()
+          @assertTrue(valid(i))
+          @assertTrue(el(i) .ge. 0 .and. el(i) .lt. msh%nelv)
+          @assertEqual(0.0_rp, res(1, i), tolerance=test_tol)
+          @assertEqual(0.0_rp, res(2, i), tolerance=test_tol)
+          @assertEqual(0.0_rp, res(3, i), tolerance=test_tol)
+       end do
+       ! Nodes strictly inside an element have exactly one owner
+       do e = 1, msh%nelv
+          do k = 2, LX - 1
+             do j = 2, LX - 1
+                do i = 2, LX - 1
+                   idx = i + LX*(j - 1) + LX*LX*(k - 1) + Xh%lxyz*(e - 1)
+                   @assertEqual(e - 1, el(idx))
+                end do
+             end do
+          end do
+       end do
+       ! Point without local element candidate
+       @assertFalse(valid(n))
+       @assertEqual(-1, el(n))
+
+       ! Zero points
+       call glob_interp%find_local_points(xyz, 0, el, rst, res, valid)
+       deallocate(xyz, rst, res, el, valid)
+    end if
+
+    call glob_interp%free()
+  end subroutine test_glob_interp_find_local
+
 
 end module test_glob_interp_par

@@ -56,8 +56,8 @@ module global_interpolation
   use comm, only : NEKO_COMM
   use mpi_f08, only : MPI_SUM, MPI_COMM, MPI_Comm_rank, &
        MPI_Comm_size, MPI_Wtime, MPI_Allreduce, MPI_IN_PLACE, MPI_INTEGER, &
-       MPI_MIN, MPI_Barrier, MPI_Reduce_Scatter_block, MPI_alltoall, &
-       MPI_ISend, MPI_IRecv
+       MPI_MIN, MPI_MAX, MPI_Barrier, MPI_Reduce_Scatter_block, &
+       MPI_alltoall, MPI_ISend, MPI_IRecv, MPI_DOUBLE_PRECISION
   use glb_intrp_comm, only : glb_intrp_comm_t
   use vector, only : vector_t
   use field, only : field_t
@@ -197,6 +197,10 @@ module global_interpolation
      procedure, pass(this) :: check_points => &
           global_interpolation_check_points
      procedure, pass(this) :: find_points_xyz => global_interpolation_find_xyz
+     !> Locate points among the elements owned by this rank only
+     !! (no PE search, no MPI communication).
+     procedure, pass(this) :: find_local_points => &
+          global_interpolation_find_local_points
      generic :: find_points => find_points_xyz, find_points_coords, &
           find_points_coords1d
      !> Evaluate the value of the field in each point.
@@ -585,30 +589,21 @@ contains
   subroutine global_interpolation_find_common(this)
     class(global_interpolation_t), target, intent(inout) :: this
     character(len=8000) :: log_buf
-    type(vector_t) :: x_t
-    type(vector_t) :: y_t
-    type(vector_t) :: z_t
-    type(matrix_t) :: rst_local_cand
-    type(vector_t) :: resx
-    type(vector_t) :: resy
-    type(vector_t) :: resz
-    type(c_ptr) :: el_cands_d
     type(matrix_t) :: res
     integer :: i, j, stupid_intent
-    type(stack_i4_t), target :: all_el_candidates
-    integer, allocatable :: n_el_cands(:)
-    integer, contiguous, pointer :: el_cands(:), point_ids(:), send_recv(:)
+    integer, contiguous, pointer :: point_ids(:), send_recv(:)
+    real(kind=rp), allocatable :: res_local(:,:)
     real(kind=rp), allocatable :: res_results(:,:)
     real(kind=rp), allocatable :: rst_results(:,:)
     integer, allocatable :: el_owner_results(:)
-    integer :: ierr, ii, n_point_cand, n_glb_point_cand, point_id, rank
+    integer :: ierr, ii, n_glb_point_cand, point_id, rank
     real(kind=rp) :: time1, time2, time_start
+    real(kind=dp) :: time_loc(2)
     !Temp stuff for glb_intrp_comm
     type(stack_i4_t) :: send_pe, recv_pe
     type(glb_intrp_comm_t) :: glb_intrp_find, glb_intrp_find_back
     type(stack_i4_t) :: send_pe_find, recv_pe_find
 
-    el_cands_d = C_NULL_PTR
     call neko_log%section('Global Interpolation')
     call glb_intrp_find%init_dofs(this%pe_size)
     call send_pe_find%init()
@@ -709,118 +704,32 @@ contains
     call neko_log%message(log_buf)
 
     !Okay, now we need to find the rst...
-    call all_el_candidates%init()
-
-    if (allocated(n_el_cands)) then
-       deallocate(n_el_cands)
-    end if
-
-    allocate(n_el_cands(this%n_points_local))
-    !> Find element candidates at this rank
-    call this%el_finder%find_batch(this%xyz_local, this%n_points_local, &
-         all_el_candidates, n_el_cands)
-
-    n_point_cand = all_el_candidates%size()
-    if (n_point_cand .gt. 1e8) then
-       print *, 'Warning, many point candidates on rank', this%pe_rank, &
-            'cands:', n_point_cand, &
-            'Consider increasing number of ranks'
-    end if
-    call x_t%init(n_point_cand)
-    call y_t%init(n_point_cand)
-    call z_t%init(n_point_cand)
-    ii = 0
-    !> Copy xyz coords to each element candidate
-    do i = 1 , this%n_points_local
-       do j = 1, n_el_cands(i)
-          ii = ii + 1
-          x_t%x(ii) = this%xyz_local(1,i)
-          y_t%x(ii) = this%xyz_local(2,i)
-          z_t%x(ii) = this%xyz_local(3,i)
-       end do
-    end do
-
-    call MPI_Barrier(this%comm)
-    time1 = MPI_Wtime()
-    write(log_buf, '(A,E15.7)') &
-         'Element candidates found, now time for finding rst, time ' // &
-         'since start of find_points (s):', time1 - time_start
-    call neko_log%message(log_buf)
-    call rst_local_cand%init(3, n_point_cand)
-    call resx%init(n_point_cand)
-    call resy%init(n_point_cand)
-    call resz%init(n_point_cand)
-
-    ! Find rst within all element candidates for target xyz (x_t, y_t, z_t)
-    call MPI_Barrier(this%comm)
-    time1 = MPI_Wtime()
-    el_cands => all_el_candidates%array()
-    if (NEKO_BCKND_DEVICE .eq. 1) then
-       call x_t%copy_from(HOST_TO_DEVICE,.false.)
-
-       call y_t%copy_from(HOST_TO_DEVICE,.false.)
-
-       call z_t%copy_from(HOST_TO_DEVICE,.false.)
-       call device_map(el_cands, el_cands_d, n_point_cand)
-       call device_memcpy(el_cands, el_cands_d, n_point_cand, &
-            HOST_TO_DEVICE, .true.)
-    end if
-
-    call this%rst_finder%find(rst_local_cand, &
-         x_t, y_t, z_t, &
-         el_cands, n_point_cand, &
-         resx, resy, resz)
-    if (NEKO_BCKND_DEVICE .eq. 1) then
-       call rst_local_cand%copy_from(DEVICE_TO_HOST,.false.)
-       call resx%copy_from(DEVICE_TO_HOST,.false.)
-       call resy%copy_from(DEVICE_TO_HOST,.false.)
-       call resz%copy_from(DEVICE_TO_HOST,.true.)
-       call device_unmap(el_cands, el_cands_d)
-    end if
-    call MPI_Barrier(this%comm)
-
-    time2 = MPI_Wtime()
-    write(log_buf, '(A,E15.7)') &
-         'Found rst with Newton iteration, time (s):', time2-time1
-    call neko_log%message(log_buf)
-
-    write(log_buf, '(A)') &
-         'Checking validity of points and choosing best candidates.'
-    call neko_log%message(log_buf)
-    call MPI_Barrier(this%comm, ierr)
-
+    !Locate the received candidate points among the elements of this rank.
+    !This step is purely rank-local (no MPI communication).
     if (allocated(this%rst_local)) deallocate(this%rst_local)
     if (allocated(this%el_owner0_local)) deallocate(this%el_owner0_local)
     allocate(this%rst_local(3, this%n_points_local))
     allocate(this%el_owner0_local(this%n_points_local))
-    ! Choose the best candidate at this rank
-    ii = 0
-    do i = 1 , this%n_points_local
-       this%xyz_local(1,i) = 10.0
-       this%xyz_local(2,i) = 10.0
-       this%xyz_local(3,i) = 10.0
-       this%rst_local(1,i) = 10.0
-       this%rst_local(2,i) = 10.0
-       this%rst_local(3,i) = 10.0
-       this%el_owner0_local(i) = -1
-       do j = 1, n_el_cands(i)
-          ii = ii + 1
-          if (rst_cmp(this%rst_local(:, i), rst_local_cand%x(:, ii), &
-               this%xyz_local(:, i), [resx%x(ii), resy%x(ii), resz%x(ii)], &
-               this%padding)) then
-             this%rst_local(1, i) = rst_local_cand%x(1, ii)
-             this%rst_local(2, i) = rst_local_cand%x(2, ii)
+    allocate(res_local(3, this%n_points_local))
 
-             this%rst_local(3, i) = rst_local_cand%x(3, ii)
-             this%xyz_local(1,i) = resx%x(ii)
-             this%xyz_local(2,i) = resy%x(ii)
-             this%xyz_local(3,i) = resz%x(ii)
-             this%el_owner0_local(i) = el_cands(ii)
-          end if
-          ! if (this%pe_rank .eq. 0) print *,i,  this%rst_local(:,i), &
-          !  this%xyz_local(:,i), this%el_owner0_local(i)
-       end do
-    end do
+    call this%find_local_points(this%xyz_local, this%n_points_local, &
+         this%el_owner0_local, this%rst_local, res_local, &
+         time_el_search = time_loc(1), time_newton = time_loc(2))
+
+    ! Profiling: report the slowest rank, as the former barriers did.
+    call MPI_Allreduce(MPI_IN_PLACE, time_loc, 2, MPI_DOUBLE_PRECISION, &
+         MPI_MAX, this%comm, ierr)
+    write(log_buf, '(A,E15.7)') &
+         'Element candidates found, now time for finding rst, time ' // &
+         'since start of find_points (s):', time1 - time_start + time_loc(1)
+    call neko_log%message(log_buf)
+    write(log_buf, '(A,E15.7)') &
+         'Found rst with Newton iteration, time (s):', time_loc(2)
+    call neko_log%message(log_buf)
+    write(log_buf, '(A)') &
+         'Checking validity of points and choosing best candidates.'
+    call neko_log%message(log_buf)
+
     call res%init(3, this%n_points)
     n_glb_point_cand = sum(this%n_points_pe)
     if (allocated(rst_results)) deallocate(rst_results)
@@ -833,8 +742,9 @@ contains
     this%rst = 1e2
     this%pe_owner = -1
     this%el_owner0 = -1
-    call glb_intrp_find_back%sendrecv(this%xyz_local, res_results, &
+    call glb_intrp_find_back%sendrecv(res_local, res_results, &
          this%n_points_local*3, n_glb_point_cand*3)
+    deallocate(res_local)
     call glb_intrp_find_back%sendrecv(this%rst_local, rst_results, &
          this%n_points_local*3, n_glb_point_cand*3)
     do i = 1, size(glb_intrp_find_back%send_pe)
@@ -1020,17 +930,8 @@ contains
     call glb_intrp_find_back%free()
     call send_pe_find%free()
     call recv_pe_find%free()
-    call x_t%free()
-    call y_t%free()
-    call z_t%free()
-    call rst_local_cand%free()
-    call resx%free()
-    call resy%free()
-    call resz%free()
     call res%free()
-    call all_el_candidates%free()
 
-    if (allocated(n_el_cands)) deallocate(n_el_cands)
     if (allocated(rst_results)) deallocate(rst_results)
     if (allocated(res_results)) deallocate(res_results)
     if (allocated(el_owner_results)) deallocate(el_owner_results)
@@ -1042,6 +943,163 @@ contains
     call neko_log%end_section()
     call neko_log%newline()
   end subroutine global_interpolation_find_common
+
+  !> Locate points among the elements owned by this rank.
+  !! For each point, all local element candidates are found with the element
+  !! finder, the reference coordinates are computed in every candidate with
+  !! Newton iteration, and the best candidate is selected with `rst_cmp`
+  !! (a candidate inside [-1-padding, 1+padding]^3 is preferred, ties broken
+  !! by the smallest residual norm).
+  !! This routine performs no MPI communication and can be called
+  !! independently on each rank. It does not modify the point state of the
+  !! object (n_points, xyz, rst, el_owner0, ..._local arrays).
+  !! @param xyz Physical coordinates of the points, (3, n_points).
+  !! @param n_points Number of points (may be zero).
+  !! @param el_owner0 Best local element (0-indexed), -1 if the point has no
+  !! local element candidate.
+  !! @param rst Reference coordinates in el_owner0. Set to 10 if the point
+  !! has no local element candidate.
+  !! @param res Residual x(rst) - xyz (componentwise) in el_owner0. Set to 10
+  !! if the point has no local element candidate.
+  !! @param valid Optional. True if el_owner0 >= 0 and rst lies within
+  !! [-1-padding, 1+padding]^3, i.e. the criterion used by `rst_cmp`.
+  !! @param time_el_search Optional. Rank-local wall time (s) spent in the
+  !! element candidate search and candidate coordinate preparation.
+  !! @param time_newton Optional. Rank-local wall time (s) spent in the
+  !! Newton iteration (including host/device transfers).
+  subroutine global_interpolation_find_local_points(this, xyz, n_points, &
+       el_owner0, rst, res, valid, time_el_search, time_newton)
+    class(global_interpolation_t), target, intent(inout) :: this
+    integer, intent(in) :: n_points
+    real(kind=rp), intent(in) :: xyz(3, n_points)
+    integer, intent(out) :: el_owner0(n_points)
+    real(kind=rp), intent(out) :: rst(3, n_points)
+    real(kind=rp), intent(out) :: res(3, n_points)
+    logical, intent(out), optional :: valid(n_points)
+    real(kind=dp), intent(out), optional :: time_el_search
+    real(kind=dp), intent(out), optional :: time_newton
+    type(vector_t) :: x_t
+    type(vector_t) :: y_t
+    type(vector_t) :: z_t
+    type(matrix_t) :: rst_local_cand
+    type(vector_t) :: resx
+    type(vector_t) :: resy
+    type(vector_t) :: resz
+    type(c_ptr) :: el_cands_d
+    type(stack_i4_t), target :: all_el_candidates
+    integer, allocatable :: n_el_cands(:)
+    integer, contiguous, pointer :: el_cands(:)
+    integer :: i, j, ii, n_point_cand
+    real(kind=dp) :: time0, time1, time2
+
+    el_cands_d = C_NULL_PTR
+    time0 = MPI_Wtime()
+
+    call all_el_candidates%init()
+    allocate(n_el_cands(n_points))
+    !> Find element candidates at this rank
+    call this%el_finder%find_batch(xyz, n_points, &
+         all_el_candidates, n_el_cands)
+
+    n_point_cand = all_el_candidates%size()
+    if (n_point_cand .gt. 1e8) then
+       print *, 'Warning, many point candidates on rank', this%pe_rank, &
+            'cands:', n_point_cand, &
+            'Consider increasing number of ranks'
+    end if
+    call x_t%init(n_point_cand)
+    call y_t%init(n_point_cand)
+    call z_t%init(n_point_cand)
+    ii = 0
+    !> Copy xyz coords to each element candidate
+    do i = 1 , n_points
+       do j = 1, n_el_cands(i)
+          ii = ii + 1
+          x_t%x(ii) = xyz(1,i)
+          y_t%x(ii) = xyz(2,i)
+          z_t%x(ii) = xyz(3,i)
+       end do
+    end do
+
+    call rst_local_cand%init(3, n_point_cand)
+    call resx%init(n_point_cand)
+    call resy%init(n_point_cand)
+    call resz%init(n_point_cand)
+    time1 = MPI_Wtime()
+
+    ! Find rst within all element candidates for target xyz (x_t, y_t, z_t)
+    el_cands => all_el_candidates%array()
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       call x_t%copy_from(HOST_TO_DEVICE,.false.)
+       call y_t%copy_from(HOST_TO_DEVICE,.false.)
+       call z_t%copy_from(HOST_TO_DEVICE,.false.)
+       call device_map(el_cands, el_cands_d, n_point_cand)
+       call device_memcpy(el_cands, el_cands_d, n_point_cand, &
+            HOST_TO_DEVICE, .true.)
+    end if
+
+    call this%rst_finder%find(rst_local_cand, &
+         x_t, y_t, z_t, &
+         el_cands, n_point_cand, &
+         resx, resy, resz)
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       call rst_local_cand%copy_from(DEVICE_TO_HOST,.false.)
+       call resx%copy_from(DEVICE_TO_HOST,.false.)
+       call resy%copy_from(DEVICE_TO_HOST,.false.)
+       call resz%copy_from(DEVICE_TO_HOST,.true.)
+       call device_unmap(el_cands, el_cands_d)
+    end if
+    time2 = MPI_Wtime()
+
+    ! Choose the best candidate at this rank
+    ii = 0
+    do i = 1 , n_points
+       res(1,i) = 10.0
+       res(2,i) = 10.0
+       res(3,i) = 10.0
+       rst(1,i) = 10.0
+       rst(2,i) = 10.0
+       rst(3,i) = 10.0
+       el_owner0(i) = -1
+       do j = 1, n_el_cands(i)
+          ii = ii + 1
+          if (rst_cmp(rst(:, i), rst_local_cand%x(:, ii), &
+               res(:, i), [resx%x(ii), resy%x(ii), resz%x(ii)], &
+               this%padding)) then
+             rst(1, i) = rst_local_cand%x(1, ii)
+             rst(2, i) = rst_local_cand%x(2, ii)
+             rst(3, i) = rst_local_cand%x(3, ii)
+             res(1,i) = resx%x(ii)
+             res(2,i) = resy%x(ii)
+             res(3,i) = resz%x(ii)
+             el_owner0(i) = el_cands(ii)
+          end if
+       end do
+    end do
+
+    if (present(valid)) then
+       do i = 1, n_points
+          valid(i) = el_owner0(i) .ge. 0 .and. &
+               abs(rst(1,i)) .le. 1.0_xp + this%padding .and. &
+               abs(rst(2,i)) .le. 1.0_xp + this%padding .and. &
+               abs(rst(3,i)) .le. 1.0_xp + this%padding
+       end do
+    end if
+    if (present(time_el_search)) time_el_search = time1 - time0
+    if (present(time_newton)) time_newton = time2 - time1
+
+    nullify(el_cands)
+    call x_t%free()
+    call y_t%free()
+    call z_t%free()
+    call rst_local_cand%free()
+    call resx%free()
+    call resy%free()
+    call resz%free()
+    call all_el_candidates%free()
+    deallocate(n_el_cands)
+
+  end subroutine global_interpolation_find_local_points
 
   !> Check the points for validity
   !! This is used to check that the points are valid and that the interpolation
