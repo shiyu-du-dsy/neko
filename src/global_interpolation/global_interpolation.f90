@@ -201,6 +201,11 @@ module global_interpolation
      !! (no PE search, no MPI communication).
      procedure, pass(this) :: find_local_points => &
           global_interpolation_find_local_points
+     !> Same result contract as find_points, but first tries to locate all
+     !! points on this rank and only falls back to the global search for
+     !! the points that could not be located locally.
+     procedure, pass(this) :: find_points_local_first => &
+          global_interpolation_find_local_first
      generic :: find_points => find_points_xyz, find_points_coords, &
           find_points_coords1d
      !> Evaluate the value of the field in each point.
@@ -586,37 +591,85 @@ contains
 
 
   !> Common routine for finding the points.
+  !! Consists of three phases:
+  !! (a) global ownership resolution (`resolve_owners`),
+  !! (b) redistribution of the owned points to their owning ranks
+  !!     (`redist_owned`), which builds the point/rank maps,
+  !! (c) setup of the evaluation data structures (`finalize_points`).
   subroutine global_interpolation_find_common(this)
     class(global_interpolation_t), target, intent(inout) :: this
     character(len=8000) :: log_buf
+    integer :: ierr
+    real(kind=rp) :: time2, time_start
+
+    call neko_log%section('Global Interpolation')
+    call MPI_Barrier(this%comm)
+    time_start = MPI_Wtime()
+    write(log_buf, '(A)') 'Global interpolation, finding points'
+    call neko_log%message(log_buf)
+
+    call global_interpolation_resolve_owners(this, this%xyz, this%n_points, &
+         this%pe_owner, this%el_owner0, this%rst, time_start)
+    call global_interpolation_redist_owned(this)
+    call global_interpolation_finalize_points(this, .false.)
+
+    call MPI_Barrier(this%comm, ierr)
+    time2 = MPI_Wtime()
+    write(log_buf, '(A,E15.7)') 'Global interpolation find points ' // &
+         'done, time (s):', time2-time_start
+    call neko_log%message(log_buf)
+    call neko_log%end_section()
+    call neko_log%newline()
+  end subroutine global_interpolation_find_common
+
+  !> Phase (a) of the point search: global ownership resolution.
+  !! Finds PE candidates for the given points, sends the points to the
+  !! candidates, locates them there with `find_local_points` and selects the
+  !! best candidate over all ranks with `rst_cmp`.
+  !! All ranks of this%comm must call this routine (collective).
+  !! The rank maps (points_at_pe, n_points_pe, ..._local arrays) are used as
+  !! working storage and hold candidate (not ownership) data on return;
+  !! `redist_owned` rebuilds them from pe_owner.
+  !! Must not access this%xyz, this%rst, this%pe_owner or this%el_owner0
+  !! directly, since these may be passed as the actual arguments.
+  !! @param xyz Coordinates of the points to resolve, (3, n).
+  !! @param n Number of points on this rank (may be zero).
+  !! @param pe_owner Owning rank, -1 if not found.
+  !! @param el_owner0 Owning element (0-indexed) on pe_owner, -1 if not found.
+  !! @param rst Reference coordinates in el_owner0.
+  !! @param time_start Start time for the log messages.
+  subroutine global_interpolation_resolve_owners(this, xyz, n, pe_owner, &
+       el_owner0, rst, time_start)
+    class(global_interpolation_t), target, intent(inout) :: this
+    integer, intent(in) :: n
+    ! inout only because glb_intrp_comm_t%sendrecv requires it; not modified
+    real(kind=rp), intent(inout) :: xyz(3, n)
+    integer, intent(inout) :: pe_owner(n)
+    integer, intent(inout) :: el_owner0(n)
+    real(kind=rp), intent(inout) :: rst(3, n)
+    real(kind=rp), intent(in) :: time_start
+    character(len=8000) :: log_buf
     type(matrix_t) :: res
-    integer :: i, j, stupid_intent
+    integer :: i, j
     integer, contiguous, pointer :: point_ids(:), send_recv(:)
     real(kind=rp), allocatable :: res_local(:,:)
     real(kind=rp), allocatable :: res_results(:,:)
     real(kind=rp), allocatable :: rst_results(:,:)
     integer, allocatable :: el_owner_results(:)
     integer :: ierr, ii, n_glb_point_cand, point_id, rank
-    real(kind=rp) :: time1, time2, time_start
+    real(kind=rp) :: time1
     real(kind=dp) :: time_loc(2)
-    !Temp stuff for glb_intrp_comm
-    type(stack_i4_t) :: send_pe, recv_pe
     type(glb_intrp_comm_t) :: glb_intrp_find, glb_intrp_find_back
     type(stack_i4_t) :: send_pe_find, recv_pe_find
 
-    call neko_log%section('Global Interpolation')
     call glb_intrp_find%init_dofs(this%pe_size)
     call send_pe_find%init()
     call recv_pe_find%init()
-    call MPI_Barrier(this%comm)
-    time_start = MPI_Wtime()
-    write(log_buf, '(A)') 'Global interpolation, finding points'
-    call neko_log%message(log_buf)
     ! Find pe candidates that the points i want may be at
     ! Add number to n_points_pe_local
     !Working arrays
     this%n_points_pe = 0
-    call this%pe_finder%find_batch(this%xyz, this%n_points, &
+    call this%pe_finder%find_batch(xyz, n, &
          this%points_at_pe, this%n_points_pe)
     call MPI_Barrier(this%comm)
     time1 = MPI_Wtime()
@@ -693,7 +746,7 @@ contains
        deallocate(this%xyz_local)
     end if
     allocate(this%xyz_local(3, this%n_points_local))
-    call glb_intrp_find%sendrecv(this%xyz, this%xyz_local, this%n_points*3, &
+    call glb_intrp_find%sendrecv(xyz, this%xyz_local, n*3, &
          this%n_points_local*3)
 
     call MPI_Barrier(this%comm)
@@ -730,7 +783,7 @@ contains
          'Checking validity of points and choosing best candidates.'
     call neko_log%message(log_buf)
 
-    call res%init(3, this%n_points)
+    call res%init(3, n)
     n_glb_point_cand = sum(this%n_points_pe)
     if (allocated(rst_results)) deallocate(rst_results)
     if (allocated(res_results)) deallocate(res_results)
@@ -739,9 +792,9 @@ contains
     allocate(res_results(3, n_glb_point_cand))
     allocate(el_owner_results(n_glb_point_cand))
     res = 1e2_rp
-    this%rst = 1e2
-    this%pe_owner = -1
-    this%el_owner0 = -1
+    rst = 1e2
+    pe_owner = -1
+    el_owner0 = -1
     call glb_intrp_find_back%sendrecv(res_local, res_results, &
          this%n_points_local*3, n_glb_point_cand*3)
     deallocate(res_local)
@@ -771,19 +824,43 @@ contains
        do j = 1, this%n_points_pe(glb_intrp_find_back%recv_pe(i))
           point_id = point_ids(j)
           ii = ii + 1
-          if (rst_cmp(this%rst(:, point_id), rst_results(:, ii), &
+          if (rst_cmp(rst(:, point_id), rst_results(:, ii), &
                res%x(:, point_id), res_results(:, ii), this%padding) .or. &
-               this%pe_owner(point_ids(j)) .eq. -1 ) then
-             this%rst(:, point_ids(j)) = rst_results(:, ii)
+               pe_owner(point_ids(j)) .eq. -1 ) then
+             rst(:, point_ids(j)) = rst_results(:, ii)
              res%x(:, point_ids(j)) = res_results(:, ii)
-             this%pe_owner(point_ids(j)) = glb_intrp_find_back%recv_pe(i)
-             this%el_owner0(point_ids(j)) = el_owner_results(ii)
+             pe_owner(point_ids(j)) = glb_intrp_find_back%recv_pe(i)
+             el_owner0(point_ids(j)) = el_owner_results(ii)
           end if
-          !  if (this%pe_rank .eq. 0) print *,point_id,  &
-          !this%rst(:,point_ids(j)),res%x(:,point_ids(j)),
-          ! this%el_owner0(point_ids(j))
        end do
     end do
+
+    call glb_intrp_find%free()
+    call glb_intrp_find_back%free()
+    call send_pe_find%free()
+    call recv_pe_find%free()
+    call res%free()
+    deallocate(rst_results)
+    deallocate(res_results)
+    deallocate(el_owner_results)
+  end subroutine global_interpolation_resolve_owners
+
+  !> Phase (b) of the point search: redistribution to the owning ranks.
+  !! Rebuilds the rank maps (points_at_pe, n_points_pe, n_points_pe_local,
+  !! offsets, n_points_local) from this%pe_owner, and sends xyz, rst and
+  !! el_owner0 of each owned point to its owning rank, filling xyz_local,
+  !! rst_local and el_owner0_local. Local points are ordered by source rank
+  !! and, within a source rank, by increasing point index; this is the
+  !! contract used by `init_redist_comm` and the LPT migration.
+  !! All ranks of this%comm must call this routine (collective).
+  subroutine global_interpolation_redist_owned(this)
+    class(global_interpolation_t), target, intent(inout) :: this
+    integer :: i, j, stupid_intent
+    integer, contiguous, pointer :: point_ids(:)
+    integer, allocatable :: el_owner_results(:)
+    integer :: ierr, ii, rank
+    type(glb_intrp_comm_t) :: glb_intrp_find
+    type(stack_i4_t) :: send_pe_find, recv_pe_find
 
     !OK, now I know the correct rst values of the points I want We now
     !send the correct rsts to the correct rank (so a point only
@@ -817,9 +894,13 @@ contains
        this%n_points_offset_pe(i) = this%n_points_pe(i-1)&
             + this%n_points_offset_pe(i-1)
     end do
-    call send_pe_find%free()
-    call recv_pe_find%free()
-    call glb_intrp_find%free()
+    ! The local arrays may still hold candidate data from phase (a). Their
+    ! size is normally >= the number of owned points (every owned point was
+    ! a candidate here). This is not guaranteed if phase (a) only handled a
+    ! subset of the points (local-first search), hence grow them if needed.
+    call global_interpolation_ensure_local_size(this, this%n_points_local)
+    allocate(el_owner_results(sum(this%n_points_pe)))
+
     call send_pe_find%init()
     call recv_pe_find%init()
     call glb_intrp_find%init_dofs(this%pe_size)
@@ -879,6 +960,66 @@ contains
     call glb_intrp_find%nbwait_no_op()
 
     call glb_intrp_find%free()
+    call send_pe_find%free()
+    call recv_pe_find%free()
+    deallocate(el_owner_results)
+  end subroutine global_interpolation_redist_owned
+
+  !> Grow the local point arrays (xyz_local, rst_local, el_owner0_local) so
+  !! that they hold at least n points. Existing allocations that are large
+  !! enough are kept untouched. The contents are not preserved.
+  subroutine global_interpolation_ensure_local_size(this, n)
+    class(global_interpolation_t), intent(inout) :: this
+    integer, intent(in) :: n
+
+    if (allocated(this%xyz_local)) then
+       if (size(this%xyz_local, 2) .lt. n) deallocate(this%xyz_local)
+    end if
+    if (.not. allocated(this%xyz_local)) allocate(this%xyz_local(3, n))
+    if (allocated(this%rst_local)) then
+       if (size(this%rst_local, 2) .lt. n) deallocate(this%rst_local)
+    end if
+    if (.not. allocated(this%rst_local)) allocate(this%rst_local(3, n))
+    if (allocated(this%el_owner0_local)) then
+       if (size(this%el_owner0_local) .lt. n) &
+            deallocate(this%el_owner0_local)
+    end if
+    if (.not. allocated(this%el_owner0_local)) &
+         allocate(this%el_owner0_local(n))
+  end subroutine global_interpolation_ensure_local_size
+
+  !> Phase (c) of the point search: set up the data structures used for
+  !! evaluation (communicator, work arrays, local interpolator, device
+  !! copies of the element indices) from the rank maps and local arrays.
+  !! Performs no collective communication.
+  !! @param all_local If true, all points are owned by this rank in their
+  !! original order: the evaluation communicator and the global work array
+  !! are not set up, and all_points_local is set.
+  subroutine global_interpolation_finalize_points(this, all_local)
+    class(global_interpolation_t), target, intent(inout) :: this
+    logical, intent(in) :: all_local
+    integer :: i, j
+    integer, contiguous, pointer :: point_ids(:)
+    type(stack_i4_t) :: send_pe, recv_pe
+
+    if (all_local) then
+       this%all_points_local = .true.
+       call this%temp_local%init(this%n_points_local)
+       call this%local_interp%init(this%Xh, this%rst_local, &
+            this%n_points_local)
+       if (NEKO_BCKND_DEVICE .eq. 1) then
+          call device_memcpy(this%el_owner0, this%el_owner0_d, &
+               this%n_points, HOST_TO_DEVICE, sync = .false.)
+          call device_map(this%el_owner0_local, this%el_owner0_local_d, &
+               this%n_points_local)
+          call device_memcpy(this%el_owner0_local, this%el_owner0_local_d, &
+               this%n_points_local, HOST_TO_DEVICE, sync = .true.)
+       end if
+       if (this%check_after_rst) then
+          call this%check_points(this%x%x, this%y%x, this%z%x)
+       end if
+       return
+    end if
 
     !Set up final way of doing communication
     call send_pe%init()
@@ -924,25 +1065,9 @@ contains
        call this%check_points(this%x%x, this%y%x, this%z%x)
     end if
 
-    !Free stuff
     call send_pe%free()
     call recv_pe%free()
-    call glb_intrp_find_back%free()
-    call send_pe_find%free()
-    call recv_pe_find%free()
-    call res%free()
-
-    if (allocated(rst_results)) deallocate(rst_results)
-    if (allocated(res_results)) deallocate(res_results)
-    if (allocated(el_owner_results)) deallocate(el_owner_results)
-    call MPI_Barrier(this%comm, ierr)
-    time2 = MPI_Wtime()
-    write(log_buf, '(A,E15.7)') 'Global interpolation find points ' // &
-         'done, time (s):', time2-time_start
-    call neko_log%message(log_buf)
-    call neko_log%end_section()
-    call neko_log%newline()
-  end subroutine global_interpolation_find_common
+  end subroutine global_interpolation_finalize_points
 
   !> Locate points among the elements owned by this rank.
   !! For each point, all local element candidates are found with the element
@@ -1115,12 +1240,22 @@ contains
     logical :: isdiff
     type(vector_t) :: x_check, y_check, z_check
 
+    ! Nothing to check, and no communication involved in the evaluation.
+    ! Otherwise, all ranks must evaluate (point-to-point exchange).
+    if (this%all_points_local .and. this%n_points .eq. 0) return
     call x_check%init(this%n_points)
     call y_check%init(this%n_points)
     call z_check%init(this%n_points)
     call this%evaluate_array(x_check%x, x)
     call this%evaluate_array(y_check%x, y)
     call this%evaluate_array(z_check%x, z)
+    ! With all points local, the device backends evaluate directly into the
+    ! device copy of the result.
+    if (NEKO_BCKND_DEVICE .eq. 1 .and. this%all_points_local) then
+       call x_check%copy_from(DEVICE_TO_HOST, .false.)
+       call y_check%copy_from(DEVICE_TO_HOST, .false.)
+       call z_check%copy_from(DEVICE_TO_HOST, .true.)
+    end if
     write(log_buf, '(A)') 'Checking validity of points.'
     call neko_log%message(log_buf)
     j = 0
@@ -1219,6 +1354,167 @@ contains
     call global_interpolation_find_common(this)
 
   end subroutine global_interpolation_find_coords1d
+
+  !> Local-first point location.
+  !! Produces the same state as `find_points` (per-point pe_owner,
+  !! el_owner0 and rst in the input order, the rank maps used by
+  !! `init_redist_comm`, the local arrays and the evaluation setup), but
+  !! avoids the global PE search when the points are already on the rank
+  !! that owns them, which is the common case for particle tracking.
+  !!
+  !! 1. Every point is located among the elements of this rank
+  !!    (`find_local_points`). A point is accepted locally if its best local
+  !!    candidate is valid under the criterion used by `rst_cmp`
+  !!    (|r|,|s|,|t| <= 1 + padding) and the Newton residual norm is
+  !!    <= tolerance * max(1, |xyz|) (guards against unconverged Newton
+  !!    iterations). Other points are unresolved.
+  !! 2. The global number of unresolved points is computed with one
+  !!    MPI_Allreduce. All ranks take the same branch.
+  !! 3. If it is zero, the PE search, all communicator setup and coordinate
+  !!    exchange are skipped; all points are owned by this rank in their
+  !!    input order and all_points_local is set.
+  !! 4. Otherwise the global ownership resolution of `find_points` is run
+  !!    on the unresolved subset only (all ranks participate), its results
+  !!    are scattered back to the input ordering, and the standard
+  !!    redistribution (rank maps) and evaluation setup are run on the full
+  !!    set of points.
+  !!
+  !! Ownership tie-breaking: a point accepted locally is always owned by the
+  !! calling rank. The global search instead compares the valid candidates
+  !! of all ranks with `rst_cmp`, i.e. by the smallest residual norm (which
+  !! for converged points is at round-off level). For points on, or within
+  !! the padding of, a face shared by two ranks it may therefore assign the
+  !! point to the other rank. Both choices satisfy the same validity
+  !! criterion (|rst| <= 1 + padding), which is the same criterion that
+  !! already decides between neighbouring elements within one rank.
+  !! @param x The x-coordinates of the points.
+  !! @param y The y-coordinates of the points.
+  !! @param z The z-coordinates of the points.
+  !! @param n_points The number of points on this rank (may be zero).
+  subroutine global_interpolation_find_local_first(this, x, y, z, n_points)
+    class(global_interpolation_t), target, intent(inout) :: this
+    integer, intent(in) :: n_points
+    real(kind=rp), intent(in) :: x(n_points)
+    real(kind=rp), intent(in) :: y(n_points)
+    real(kind=rp), intent(in) :: z(n_points)
+    real(kind=rp), allocatable :: res(:,:), xyz_sub(:,:), rst_sub(:,:)
+    integer, allocatable :: unres_idx(:), pe_sub(:), el_sub(:)
+    integer :: i, k, n_unres, ierr
+    integer :: counts(2)
+    real(kind=dp) :: t0, t1, t2, t3
+    logical, allocatable :: valid(:)
+    character(len=LOG_SIZE) :: log_buf
+
+    t0 = MPI_Wtime()
+    call this%free_points()
+    call this%free_points_local()
+    this%n_points = n_points
+    call global_interpolation_init_point_arrays(this)
+    do i = 1, n_points
+       this%xyz(1, i) = x(i)
+       this%xyz(2, i) = y(i)
+       this%xyz(3, i) = z(i)
+    end do
+
+    ! 1. Local location of all points (no communication)
+    allocate(res(3, n_points), valid(n_points))
+    call this%find_local_points(this%xyz, n_points, this%el_owner0, &
+         this%rst, res, valid)
+    n_unres = 0
+    do i = 1, n_points
+       if (.not. lf_accept(i)) n_unres = n_unres + 1
+    end do
+    allocate(unres_idx(n_unres))
+    k = 0
+    do i = 1, n_points
+       if (lf_accept(i)) then
+          this%pe_owner(i) = this%pe_rank
+       else
+          k = k + 1
+          unres_idx(k) = i
+       end if
+    end do
+    deallocate(res, valid)
+
+    ! 2. Global number of locally resolved / unresolved points
+    counts(1) = n_points - n_unres
+    counts(2) = n_unres
+    call MPI_Allreduce(MPI_IN_PLACE, counts, 2, MPI_INTEGER, MPI_SUM, &
+         this%comm, ierr)
+    t1 = MPI_Wtime()
+
+    if (counts(2) .eq. 0) then
+       ! 3. Every point is owned by this rank, in input order. Build the
+       !    rank maps exactly as redist_owned would for this case.
+       t2 = t1
+       do i = 0, this%pe_size - 1
+          call this%points_at_pe(i)%clear()
+       end do
+       do i = 1, n_points
+          call this%points_at_pe(this%pe_rank)%push(i)
+       end do
+       this%n_points_pe = 0
+       this%n_points_pe(this%pe_rank) = n_points
+       this%n_points_pe_local = this%n_points_pe
+       this%n_points_offset_pe(0) = 0
+       do i = 1, this%pe_size - 1
+          this%n_points_offset_pe(i) = this%n_points_offset_pe(i-1) + &
+               this%n_points_pe(i-1)
+       end do
+       this%n_points_offset_pe_local = this%n_points_offset_pe
+       this%n_points_local = n_points
+       call global_interpolation_ensure_local_size(this, n_points)
+       if (n_points .gt. 0) then
+          this%xyz_local(:, 1:n_points) = this%xyz
+          this%rst_local(:, 1:n_points) = this%rst
+          this%el_owner0_local(1:n_points) = this%el_owner0
+       end if
+       call global_interpolation_finalize_points(this, .true.)
+    else
+       ! 4. Global fallback for the unresolved subset (collective)
+       call neko_log%section('Global Interpolation')
+       allocate(xyz_sub(3, n_unres), rst_sub(3, n_unres))
+       allocate(pe_sub(n_unres), el_sub(n_unres))
+       do k = 1, n_unres
+          xyz_sub(:, k) = this%xyz(:, unres_idx(k))
+       end do
+       call global_interpolation_resolve_owners(this, xyz_sub, n_unres, &
+            pe_sub, el_sub, rst_sub, real(t1, rp))
+       call neko_log%end_section()
+       t2 = MPI_Wtime()
+
+       do k = 1, n_unres
+          i = unres_idx(k)
+          this%pe_owner(i) = pe_sub(k)
+          this%el_owner0(i) = el_sub(k)
+          this%rst(:, i) = rst_sub(:, k)
+       end do
+       deallocate(xyz_sub, rst_sub, pe_sub, el_sub)
+       call global_interpolation_redist_owned(this)
+       call global_interpolation_finalize_points(this, .false.)
+    end if
+    deallocate(unres_idx)
+    t3 = MPI_Wtime()
+
+    write(log_buf, '(A,I0,A,I0)') 'Local-first find: local ', &
+         counts(1), ', unresolved ', counts(2)
+    call neko_log%message(log_buf)
+    write(log_buf, '(A,4(1X,E11.4))') ' t loc/fallb/merge/tot (s):', &
+         t1 - t0, t2 - t1, t3 - t2, t3 - t0
+    call neko_log%message(log_buf)
+
+  contains
+
+    !> Local acceptance criterion of point i (see above).
+    logical function lf_accept(i)
+      integer, intent(in) :: i
+      lf_accept = valid(i)
+      if (.not. lf_accept) return
+      lf_accept = norm2(real(res(:, i), xp)) .le. this%tolerance * &
+           max(1.0_xp, norm2(real(this%xyz(:, i), xp)))
+    end function lf_accept
+
+  end subroutine global_interpolation_find_local_first
 
 
   subroutine global_interpolation_init_point_arrays(this)

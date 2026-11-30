@@ -466,5 +466,75 @@ contains
     call glob_interp%free()
   end subroutine test_glob_interp_find_local
 
+  !> Verifies find_points_local_first against find_points: for rank-local
+  !! points (global search skipped) and for points shifted so that part of
+  !! them belong to the other rank (global fallback). Points with the same
+  !! owner must get identical element and rst; all points must interpolate
+  !! the coordinates exactly, and the number of owned points must match the
+  !! redistribution maps.
+  @test(npes=[2])
+  subroutine test_glob_interp_local_first(this)
+    class (test_glob_interp), intent(inout) :: this
+    type(space_t) :: Xh
+    type(mesh_t) :: msh
+    type(dofmap_t) :: dof
+    type(global_interpolation_t) :: glob_interp
+    integer, parameter :: LX = 4
+    integer :: i, n, pass
+    integer, allocatable :: pe_ref(:), el_ref(:)
+    real(kind=rp), allocatable :: rst_ref(:,:), x(:), y(:), z(:), vals(:)
+    real(kind=rp) :: test_tol
+
+    if (NEKO_BCKND_OPENCL .eq. 1) then
+       return
+    end if
+    call test_glob_interp_gen_msh(msh)
+    call Xh%init(GLL, lx, lx, lx)
+    call dof%init(msh, Xh)
+    call glob_interp%init(dof)
+    test_tol = glob_interp%tolerance
+
+    n = dof%size()
+    allocate(x(n), y(n), z(n), vals(n), pe_ref(n), el_ref(n), rst_ref(3, n))
+    do pass = 1, 2
+       do i = 1, n
+          x(i) = dof%x%x(i,1,1,1)
+          y(i) = dof%y%x(i,1,1,1)
+          z(i) = dof%z%x(i,1,1,1)
+          ! Second pass: move points along the cylinder axis
+          if (pass .eq. 2) z(i) = modulo(z(i) + 0.3_rp, 1.0_rp)
+       end do
+
+       call glob_interp%find_points(x, y, z, n)
+       pe_ref = glob_interp%pe_owner
+       el_ref = glob_interp%el_owner0
+       rst_ref = glob_interp%rst
+
+       call glob_interp%find_points_local_first(x, y, z, n)
+       @assertEqual(n, glob_interp%n_points)
+       @assertEqual(sum(glob_interp%n_points_pe_local), glob_interp%n_points_local)
+       do i = 1, n
+          @assertTrue(glob_interp%pe_owner(i) .ge. 0)
+          if (glob_interp%pe_owner(i) .eq. pe_ref(i)) then
+             @assertEqual(el_ref(i), glob_interp%el_owner0(i))
+             @assertEqual(rst_ref(:, i), glob_interp%rst(:, i))
+          else
+             ! Shared rank boundary: kept on the calling rank
+             @assertEqual(pe_rank, glob_interp%pe_owner(i))
+          end if
+       end do
+       call glob_interp%evaluate_host(vals, dof%x%x)
+       do i = 1, n
+          @assertEqual(x(i), vals(i), tolerance=test_tol)
+       end do
+       call glob_interp%evaluate_host(vals, dof%z%x)
+       do i = 1, n
+          @assertEqual(z(i), vals(i), tolerance=test_tol)
+       end do
+    end do
+
+    call glob_interp%free()
+  end subroutine test_glob_interp_local_first
+
 
 end module test_glob_interp_par

@@ -53,6 +53,9 @@
                 "none"
               ]
             },
+            "migration_local_first": {
+              "type": "boolean"
+            },
             "nonlinear_coefficient": {
               "type": "number",
               "x-neko-real": true

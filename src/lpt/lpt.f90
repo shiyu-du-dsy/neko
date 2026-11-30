@@ -199,6 +199,7 @@ contains
     logical :: snapshots_per_file_found
     character(len=:), allocatable :: restart_file
     logical :: restarting
+    logical :: local_first
 
     call this%free()
 
@@ -224,7 +225,9 @@ contains
     case default
        call neko_error("lpt migration_strategy must be 'owner' or 'none'")
     end select
-    call this%migration%init(this%lag_len, migration_strategy_id)
+    call json_get_or_default(json, "migration_local_first", local_first, &
+         .true.)
+    call this%migration%init(this%lag_len, migration_strategy_id, local_first)
 
     call json_get(json, "inertia", this%inertia)
 

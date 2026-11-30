@@ -43,6 +43,7 @@ module lpt_migrate
   use device, only : HOST_TO_DEVICE, DEVICE_TO_HOST
   use scratch_registry, only : neko_scratch_registry
   use particles, only : particles_t
+  use profiler, only : profiler_start_region, profiler_end_region
   implicit none
   private
 
@@ -52,6 +53,9 @@ module lpt_migrate
   type, public :: lpt_migrate_t
      integer :: lag_len = 0
      integer :: strategy = LPT_MIGRATE_TO_OWNER
+     !> Locate particles on their current rank first and only use the
+     !! global search for those that left it (owner strategy only).
+     logical :: local_first = .true.
    contains
      procedure, pass(this) :: init => lpt_migrate_init
      procedure, pass(this) :: free => lpt_migrate_free
@@ -70,14 +74,19 @@ contains
   !> Initialise particle migration settings.
   !! @param lag_len Number of lagged RHS levels carried by particles.
   !! @param strategy Optional migration strategy identifier.
-  subroutine lpt_migrate_init(this, lag_len, strategy)
+  !! @param local_first Optional, use local-first particle location for the
+  !! owner strategy (default true).
+  subroutine lpt_migrate_init(this, lag_len, strategy, local_first)
     class(lpt_migrate_t), intent(inout) :: this
     integer, intent(in) :: lag_len
     integer, intent(in), optional :: strategy
+    logical, intent(in), optional :: local_first
 
     this%lag_len = lag_len
     this%strategy = LPT_MIGRATE_TO_OWNER
     if (present(strategy)) this%strategy = strategy
+    this%local_first = .true.
+    if (present(local_first)) this%local_first = local_first
   end subroutine lpt_migrate_init
 
   !> Reset migration settings to defaults.
@@ -86,6 +95,7 @@ contains
 
     this%lag_len = 0
     this%strategy = LPT_MIGRATE_TO_OWNER
+    this%local_first = .true.
   end subroutine lpt_migrate_free
 
   !> Build an even rank distribution from the root-rank particle count.
@@ -195,7 +205,16 @@ contains
       end if
 
       n_particles_old = n
-      call global_interp%find_points(x%x, y%x, z%x, n)
+      ! Particles are expected to stay on their owning rank between steps,
+      ! so locate them locally first. The resulting rank maps follow the
+      ! same contract as find_points, so the migration below is unchanged.
+      call profiler_start_region('LPT_locate_particles')
+      if (this%local_first) then
+         call global_interp%find_points_local_first(x%x, y%x, z%x, n)
+      else
+         call global_interp%find_points(x%x, y%x, z%x, n)
+      end if
+      call profiler_end_region('LPT_locate_particles')
       n_particles_local = global_interp%n_points_local
 
       migration_needed = .false.
@@ -599,10 +618,16 @@ contains
     integer, intent(in) :: n_local
 
     global_interp%n_points = n_local
-    global_interp%n_points_local = n_local
-    call global_interp%temp_local%init(n_local)
-    call global_interp%local_interp%init(global_interp%Xh, &
-         global_interp%rst_local, n_local)
+    ! The point search already set up temp_local and the local interpolator
+    ! for rst_local(:, 1:n_points_local), which is exactly the migrated
+    ! particle set. Only rebuild them (weights, host-device copy) if the
+    ! sizes do not match.
+    if (global_interp%n_points_local .ne. n_local) then
+       global_interp%n_points_local = n_local
+       call global_interp%temp_local%init(n_local)
+       call global_interp%local_interp%init(global_interp%Xh, &
+            global_interp%rst_local, n_local)
+    end if
     global_interp%all_points_local = .true.
   end subroutine localize_global_interpolation
 

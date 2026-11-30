@@ -618,6 +618,14 @@ When `inertia` is `true`, the JSON particle input also requires:
 Optional fields for this simcomp are:
 - `migration_strategy`: controls particle ownership migration. Supported values
   are `owner` (default) and `none`.
+- `migration_local_first`: with the `owner` strategy, first locate the
+  particles among the elements of their current rank and only run the global
+  (all-rank) point search for the particles that could not be located there.
+  When no particle has left its rank, the global search and its communication
+  are skipped entirely. Defaults to `true`. A particle on, or within the
+  interpolation `padding` of, a face shared by two ranks stays on its current
+  rank, whereas the global search may assign it to the neighbouring rank;
+  both are valid owners under the same point validity criterion.
 - `nonlinear_coefficient`: nonlinear drag coefficient for inertial particles.
   Defaults to `0.15`.
 - `nonlinear_exponent`: nonlinear drag exponent for inertial particles.
