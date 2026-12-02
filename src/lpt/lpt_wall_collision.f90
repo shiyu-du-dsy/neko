@@ -36,8 +36,8 @@ submodule (lpt) lpt_wall_collision
   use lpt_wall_collision_cpu, only : lpt_handle_elastic_wall_collisions_cpu
   use lpt_wall_collision_device, only : lpt_wall_collide_device
   use lpt_wall_geometry, only : LPT_WALL_RESTITUTION
-  use device, only : HOST_TO_DEVICE, DEVICE_TO_HOST, device_map, &
-       device_memcpy, device_deassociate, device_free, device_sync
+  use device, only : HOST_TO_DEVICE, device_map, device_memcpy, &
+       device_deassociate, device_free
   use, intrinsic :: iso_c_binding, only : c_ptr, C_NULL_PTR, c_associated
   use utils, only : neko_warning
   implicit none
@@ -121,6 +121,16 @@ contains
 
       el_list_d = C_NULL_PTR
 
+      ! Device backends: the collision updates the particle state and its
+      ! histories in place on the device, which stays the authoritative copy
+      ! (nothing is copied back to the host here). Host consumers refresh
+      ! what they read: the periodic wrap copies the coordinates for the
+      ! host point location, migration packs from the device data, and
+      ! output and checkpointing synchronise all particle vectors. The
+      ! blocking read of the collision counters in gather_stats (same
+      ! queue) orders the launch before the diagnostics and before the
+      ! staging buffers below are released.
+
       ! LPT device location pipeline: the start-of-step locations are
       ! device-resident (read-only for the collision kernel), no staging.
       if (NEKO_BCKND_DEVICE .eq. 1) then
@@ -131,12 +141,7 @@ contains
                  acc_xlag, acc_ylag, acc_zlag, acc_xlaglag, acc_ylaglag, &
                  acc_zlaglag, u_old, v_old, w_old, acc_x, acc_y, acc_z, &
                  LPT_WALL_RESTITUTION, lag_len, n)
-            call device_sync()
             call lpt_report_wall_diagnostics(this%wall_geom)
-            call lpt_wall_collision_sync_from_device(x, y, z, u, v, w, &
-                 u_lag, v_lag, w_lag, u_laglag, v_laglag, w_laglag, &
-                 acc_xlag, acc_ylag, acc_zlag, acc_xlaglag, acc_ylaglag, &
-                 acc_zlaglag, u_old, v_old, w_old, acc_x, acc_y, acc_z)
             return
          end if
       end if
@@ -169,13 +174,7 @@ contains
               acc_ylag, acc_zlag, acc_xlaglag, acc_ylaglag, acc_zlaglag, &
               u_old, v_old, w_old, acc_x, acc_y, acc_z, &
               LPT_WALL_RESTITUTION, lag_len, n)
-         call device_sync()
          call lpt_report_wall_diagnostics(this%wall_geom)
-
-         call lpt_wall_collision_sync_from_device(x, y, z, u, v, w, u_lag, &
-              v_lag, w_lag, u_laglag, v_laglag, w_laglag, acc_xlag, &
-              acc_ylag, acc_zlag, acc_xlaglag, acc_ylaglag, acc_zlaglag, &
-              u_old, v_old, w_old, acc_x, acc_y, acc_z)
 
          call rst_old%free()
       else
@@ -217,47 +216,5 @@ contains
     end if
 
   end subroutine lpt_report_wall_diagnostics
-
-  !> Copy wall-collision-updated particle state from device to host.
-  subroutine lpt_wall_collision_sync_from_device(x, y, z, u, v, w, &
-       u_lag, v_lag, w_lag, u_laglag, v_laglag, w_laglag, acc_xlag, &
-       acc_ylag, acc_zlag, acc_xlaglag, acc_ylaglag, acc_zlaglag, u_old, &
-       v_old, w_old, acc_x, acc_y, acc_z)
-    type(vector_t), intent(inout) :: x, y, z
-    type(vector_t), intent(inout) :: u, v, w
-    type(vector_t), intent(inout) :: u_lag, v_lag, w_lag
-    type(vector_t), intent(inout) :: u_laglag, v_laglag, w_laglag
-    type(vector_t), intent(inout) :: acc_xlag, acc_ylag, acc_zlag
-    type(vector_t), intent(inout) :: acc_xlaglag, acc_ylaglag
-    type(vector_t), intent(inout) :: acc_zlaglag
-    type(vector_t), intent(inout) :: u_old, v_old, w_old
-    type(vector_t), intent(inout) :: acc_x, acc_y, acc_z
-
-    call x%copy_from(DEVICE_TO_HOST, .false.)
-    call y%copy_from(DEVICE_TO_HOST, .false.)
-    call z%copy_from(DEVICE_TO_HOST, .false.)
-    call u%copy_from(DEVICE_TO_HOST, .false.)
-    call v%copy_from(DEVICE_TO_HOST, .false.)
-    call w%copy_from(DEVICE_TO_HOST, .false.)
-    call u_lag%copy_from(DEVICE_TO_HOST, .false.)
-    call v_lag%copy_from(DEVICE_TO_HOST, .false.)
-    call w_lag%copy_from(DEVICE_TO_HOST, .false.)
-    call u_laglag%copy_from(DEVICE_TO_HOST, .false.)
-    call v_laglag%copy_from(DEVICE_TO_HOST, .false.)
-    call w_laglag%copy_from(DEVICE_TO_HOST, .false.)
-    call acc_xlag%copy_from(DEVICE_TO_HOST, .false.)
-    call acc_ylag%copy_from(DEVICE_TO_HOST, .false.)
-    call acc_zlag%copy_from(DEVICE_TO_HOST, .false.)
-    call acc_xlaglag%copy_from(DEVICE_TO_HOST, .false.)
-    call acc_ylaglag%copy_from(DEVICE_TO_HOST, .false.)
-    call acc_zlaglag%copy_from(DEVICE_TO_HOST, .false.)
-    call u_old%copy_from(DEVICE_TO_HOST, .false.)
-    call v_old%copy_from(DEVICE_TO_HOST, .false.)
-    call w_old%copy_from(DEVICE_TO_HOST, .false.)
-    call acc_x%copy_from(DEVICE_TO_HOST, .false.)
-    call acc_y%copy_from(DEVICE_TO_HOST, .false.)
-    call acc_z%copy_from(DEVICE_TO_HOST, .false.)
-    call device_sync()
-  end subroutine lpt_wall_collision_sync_from_device
 
 end submodule lpt_wall_collision
