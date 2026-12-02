@@ -700,15 +700,27 @@ contains
   !! direction, and the cone half-angle is the largest sampled angle from
   !! the mean normal plus the largest angle between neighbouring samples,
   !! both enlarged by 1%. The slab is the range of (X - c) . axis over the
-  !! samples, grown by the same derivative margin as the radius.
+  !! samples, grown by the same margin as the radius.
+  !! The margin bounds how far the surface strays from the samples inside a
+  !! sample cell. It is the smaller of the first-order bound (half a sample
+  !! spacing times the largest tangent, the distance to the nearest sample)
+  !! and the second-order bound of the bilinear interpolation of the cell
+  !! corners, \f$ h_s^2/8 \max|X_{ss}| + h_t^2/8 \max|X_{tt}| \f$, doubled
+  !! because the maxima are sampled. The interpolant stays within the hull of
+  !! the samples, so both bounds enclose the surface; the second-order one
+  !! follows the curvature instead of the patch size, so that a curved patch
+  !! is not inflated by a margin of the order of its size (a particle moving
+  !! parallel to a curved wall would otherwise pass the culling of every
+  !! nearby patch down to the finest subdivision level).
   subroutine patch_bounds(this, f, box, c, r, axis, theta, slab)
     type(lpt_wall_geometry_t), intent(in) :: this
     integer, intent(in) :: f
     real(kind=rp), intent(in) :: box(4)
     real(kind=rp), intent(out) :: c(3), r, axis(3), theta, slab(2)
     real(kind=rp) :: xs_(3), xt_(3), nv(3), margin, h
+    real(kind=rp) :: xss_(3), xst_(3), xtt_(3)
     real(kind=rp), allocatable :: xp(:,:,:), np(:,:,:)
-    real(kind=rp) :: hs, ht, gs, gt, nrm, dmax
+    real(kind=rp) :: hs, ht, gs, gt, gss, gtt, nrm, dmax
     integer :: m, a, b
 
     m = max(3, 2 * this%lx - 1)
@@ -717,12 +729,17 @@ contains
     ht = (box(4) - box(3)) / (m - 1)
     gs = 0.0_rp
     gt = 0.0_rp
+    gss = 0.0_rp
+    gtt = 0.0_rp
     do b = 1, m
        do a = 1, m
-          call eval_first(this, f, [box(1) + (a - 1) * hs, &
-               box(3) + (b - 1) * ht], xp(:, a, b), xs_, xt_)
+          call eval_local(this, f, [box(1) + (a - 1) * hs, &
+               box(3) + (b - 1) * ht], xp(:, a, b), xs_, xt_, xss_, xst_, &
+               xtt_)
           gs = max(gs, norm2(xs_))
           gt = max(gt, norm2(xt_))
+          gss = max(gss, norm2(xss_))
+          gtt = max(gtt, norm2(xtt_))
           nv = cross(xs_, xt_)
           nrm = norm2(nv)
           if (nrm .gt. 0.0_rp) then
@@ -742,7 +759,10 @@ contains
           r = max(r, norm2(xp(:, a, b) - c))
        end do
     end do
-    margin = 0.5_rp * (hs * gs + ht * gt)
+    margin = min(0.5_rp * (hs * gs + ht * gt), &
+         0.25_rp * (hs * hs * gss + ht * ht * gtt))
+    ! Round-off floor relative to the patch size.
+    margin = max(margin, 64.0_rp * NEKO_EPS * max(r, maxval(abs(c))))
     r = 1.01_rp * (r + margin)
 
     axis(1) = sum(np(1,:,:))

@@ -264,7 +264,9 @@ LPT_INLINE real lw_angle(real3 u, real3 v) {
   return atan2(lw_nrm(lw_cross(u, v)), lw_dot(u, v));
 }
 
-/* patch_bounds, two passes over the samples */
+/* patch_bounds, two passes over the samples. The margin is the smaller
+   of the first-order and the (doubled) second-order bound of the surface
+   between samples, see patch_bounds. */
 LPT_INLINE void lw_patch_bounds(lw_geom g, int f, LPT_P const real *box,
                                 LPT_P real3 *c, LPT_P real *r,
                                 LPT_P real3 *axis, LPT_P real *theta,
@@ -273,15 +275,17 @@ LPT_INLINE void lw_patch_bounds(lw_geom g, int f, LPT_P const real *box,
   const real hs = (box[1] - box[0]) / (m - 1);
   const real ht = (box[3] - box[2]) / (m - 1);
   const real orient = lw_fr(g, f, LPT_FR_ORIENT);
-  real3 sx = LPT_V3(0.0f, 0.0f, 0.0f), sn = sx, x, xs, xt;
-  real gs = 0.0f, gt = 0.0f;
+  real3 sx = LPT_V3(0.0f, 0.0f, 0.0f), sn = sx, x, xs, xt, xss, xst, xtt;
+  real gs = 0.0f, gt = 0.0f, gss = 0.0f, gtt = 0.0f;
   int degenerate = 0;
   for (int b = 1; b <= m; b++) {
     for (int a = 1; a <= m; a++) {
-      lw_eval1(g, f, box[0] + (a - 1) * hs, box[2] + (b - 1) * ht, &x, &xs,
-               &xt);
+      lw_eval2(g, f, box[0] + (a - 1) * hs, box[2] + (b - 1) * ht, &x, &xs,
+               &xt, &xss, &xst, &xtt);
       gs = lw_max(gs, lw_nrm(xs));
       gt = lw_max(gt, lw_nrm(xt));
+      gss = lw_max(gss, lw_nrm(xss));
+      gtt = lw_max(gtt, lw_nrm(xtt));
       const real3 nv = lw_cross(xs, xt);
       const real nl = lw_nrm(nv);
       if (nl > 0.0f) sn = lw_add(sn, lw_scale(orient / nl, nv));
@@ -290,7 +294,10 @@ LPT_INLINE void lw_patch_bounds(lw_geom g, int f, LPT_P const real *box,
     }
   }
   *c = lw_scale(1.0f / (real) (m * m), sx);
-  const real margin = 0.5f * (hs * gs + ht * gt);
+  const real margin0 = lw_min(0.5f * (hs * gs + ht * gt),
+                              0.25f * (hs * hs * gss + ht * ht * gtt));
+  const real cmax = lw_max(fabs((*c).x), lw_max(fabs((*c).y), fabs((*c).z)));
+  real margin;
   const real nl = lw_nrm(sn);
   *r = 0.0f;
   if (degenerate || !(nl > 0.0f)) {
@@ -300,6 +307,7 @@ LPT_INLINE void lw_patch_bounds(lw_geom g, int f, LPT_P const real *box,
                  &xs, &xt);
         *r = lw_max(*r, lw_nrm(lw_sub(x, *c)));
       }
+    margin = lw_max(margin0, 64.0f * LPT_EPS * lw_max(*r, cmax));
     *r = 1.01f * (*r + margin);
     *axis = LPT_V3(0.0f, 0.0f, 1.0f);
     *theta = LPT_HUGE;
@@ -331,6 +339,7 @@ LPT_INLINE void lw_patch_bounds(lw_geom g, int f, LPT_P const real *box,
       prev_row[a - 1] = nn;
     }
   }
+  margin = lw_max(margin0, 64.0f * LPT_EPS * lw_max(*r, cmax));
   *r = 1.01f * (*r + margin);
   *theta = 1.01f * (*theta + dmax);
   slab[0] -= 1.01f * margin;

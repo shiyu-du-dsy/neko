@@ -278,7 +278,9 @@ LPT_DEV T lpt_angle(lpt_v3<T> u, lpt_v3<T> v) {
   return atan2(nrm3(cross3(u, v)), dot3(u, v));
 }
 
-/* patch_bounds, in two passes over the samples (no sample storage) */
+/* patch_bounds, in two passes over the samples (no sample storage). The
+   margin is the smaller of the first-order and the (doubled) second-order
+   bound of the surface between samples, see patch_bounds. */
 template<typename T>
 LPT_DEV void lpt_patch_bounds(const lpt_wall_geom<T> &g, int f,
                               const T box[4], lpt_v3<T> &c, T &r,
@@ -287,15 +289,17 @@ LPT_DEV void lpt_patch_bounds(const lpt_wall_geom<T> &g, int f,
   const T hs = (box[1] - box[0]) / (m - 1);
   const T ht = (box[3] - box[2]) / (m - 1);
   const T orient = fr_of(g, f)[LPT_FR_ORIENT];
-  lpt_v3<T> sx = mk3<T>(0, 0, 0), sn = sx, x, xs, xt;
-  T gs = 0, gt = 0;
+  lpt_v3<T> sx = mk3<T>(0, 0, 0), sn = sx, x, xs, xt, xss, xst, xtt;
+  T gs = 0, gt = 0, gss = 0, gtt = 0;
   bool degenerate = false;
   for (int b = 1; b <= m; b++) {
     for (int a = 1; a <= m; a++) {
-      lpt_eval1(g, f, box[0] + (a - 1) * hs, box[2] + (b - 1) * ht, x, xs,
-                xt);
+      lpt_eval2(g, f, box[0] + (a - 1) * hs, box[2] + (b - 1) * ht, x, xs,
+                xt, xss, xst, xtt);
       gs = lpt_max(gs, nrm3(xs));
       gt = lpt_max(gt, nrm3(xt));
+      gss = lpt_max(gss, nrm3(xss));
+      gtt = lpt_max(gtt, nrm3(xtt));
       const lpt_v3<T> nv = cross3(xs, xt);
       const T nl = nrm3(nv);
       if (nl > (T) 0) sn = sn + (orient / nl) * nv;
@@ -304,7 +308,10 @@ LPT_DEV void lpt_patch_bounds(const lpt_wall_geom<T> &g, int f,
     }
   }
   c = ((T) 1 / (T) (m * m)) * sx;
-  const T margin = (T) 0.5 * (hs * gs + ht * gt);
+  const T margin0 = lpt_min((T) 0.5 * (hs * gs + ht * gt),
+                            (T) 0.25 * (hs * hs * gss + ht * ht * gtt));
+  const T cmax = lpt_max(fabs(c.x), lpt_max(fabs(c.y), fabs(c.z)));
+  T margin;
   const T nl = nrm3(sn);
   r = 0;
   if (degenerate || !(nl > (T) 0)) {
@@ -314,6 +321,7 @@ LPT_DEV void lpt_patch_bounds(const lpt_wall_geom<T> &g, int f,
                   xs, xt);
         r = lpt_max(r, nrm3(x - c));
       }
+    margin = lpt_max(margin0, (T) 64 * lpt_eps<T>() * lpt_max(r, cmax));
     r = (T) 1.01 * (r + margin);
     axis = mk3<T>(0, 0, 1);
     theta = lpt_huge<T>();
@@ -345,6 +353,7 @@ LPT_DEV void lpt_patch_bounds(const lpt_wall_geom<T> &g, int f,
       prev_row[a - 1] = nn;
     }
   }
+  margin = lpt_max(margin0, (T) 64 * lpt_eps<T>() * lpt_max(r, cmax));
   r = (T) 1.01 * (r + margin);
   theta = (T) 1.01 * (theta + dmax);
   slab[0] -= (T) 1.01 * margin;
