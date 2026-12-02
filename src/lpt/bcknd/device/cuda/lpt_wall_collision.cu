@@ -39,7 +39,9 @@
 
 extern "C" {
 
-  /** Fortran wrapper for the elastic particle-wall collision kernel */
+  /** Fortran wrapper for the elastic particle-wall collisions:
+      broad phase with compaction into ids (>= n entries), then the narrow
+      phase for the kept particles */
   void cuda_lpt_wall_collide(
       void *xf, void *fr, void *fi, void *zg,
       void *el_ptr, void *el_facets, void *el_radius,
@@ -54,14 +56,46 @@ extern "C" {
       void *acc_xlaglag, void *acc_ylaglag, void *acc_zlaglag,
       void *u_old, void *v_old, void *w_old,
       void *acc_x, void *acc_y, void *acc_z,
-      int *lag_len, real *e_n, int *n, void *stats, cudaStream_t strm) {
+      int *lag_len, real *e_n, int *n, void *ids, void *stats,
+      cudaStream_t strm) {
 
     if (*n <= 0) {
       return;
     }
 
-    const dim3 nthrds(128, 1, 1);
-    const dim3 nblcks(((*n) + 128 - 1) / 128, 1, 1);
+    /* Broad phase and compaction into ids; the kept count accumulates in
+       stats[LPT_ST_NCAND], which is zero on entry (reset by the host when
+       the counters are gathered after each launch). */
+    const dim3 nthrds_b(LPT_BROAD_THREADS, 1, 1);
+    const dim3 nblcks_b(((*n) + LPT_BROAD_THREADS - 1) / LPT_BROAD_THREADS,
+                        1, 1);
+    lpt_wall_broad_kernel<real>
+      <<<nblcks_b, nthrds_b, 0, strm>>>(
+          (real *) fr, (int *) el_ptr, (int *) el_facets, (real *) el_radius,
+          *nelv, (int *) el_list,
+          (real *) x_old, (real *) y_old, (real *) z_old,
+          (real *) x, (real *) y, (real *) z, (real *) d,
+          *n, (int *) ids, (unsigned int *) stats);
+    CUDA_CHECK(cudaGetLastError());
+
+    /* Resident narrow-phase blocks on this device, queried once */
+    static int max_blcks = 0;
+    if (max_blcks == 0) {
+      int dev, nsm, nb;
+      CUDA_CHECK(cudaGetDevice(&dev));
+      CUDA_CHECK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount,
+                                        dev));
+      CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+          &nb, lpt_wall_collide_kernel<real>, LPT_NARROW_THREADS, 0));
+      max_blcks = nsm * (nb > 0 ? nb : 1);
+    }
+
+    /* Narrow phase over the kept particles. Their number is only known on
+       the device: launch a grid that fills the device (grid-stride loop),
+       or one thread per particle if that is fewer. */
+    const int nb_n = ((*n) + LPT_NARROW_THREADS - 1) / LPT_NARROW_THREADS;
+    const dim3 nthrds(LPT_NARROW_THREADS, 1, 1);
+    const dim3 nblcks(nb_n < max_blcks ? nb_n : max_blcks, 1, 1);
 
     lpt_wall_collide_kernel<real>
       <<<nblcks, nthrds, 0, strm>>>(
@@ -78,7 +112,7 @@ extern "C" {
           (real *) acc_xlaglag, (real *) acc_ylaglag, (real *) acc_zlaglag,
           (real *) u_old, (real *) v_old, (real *) w_old,
           (real *) acc_x, (real *) acc_y, (real *) acc_z,
-          *lag_len, *e_n, *n, (unsigned int *) stats);
+          *lag_len, *e_n, (int *) ids, (unsigned int *) stats);
     CUDA_CHECK(cudaGetLastError());
   }
 

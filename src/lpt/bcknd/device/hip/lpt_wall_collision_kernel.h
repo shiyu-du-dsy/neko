@@ -36,13 +36,89 @@
 #define __LPT_WALL_COLLISION_KERNEL_H__
 
 /*
- * Elastic collisions of particles with the high-order wall facets: one
- * thread per particle, the algorithm is shared with the other device
- * backends in lpt_wall_intersect.h (a port of lpt_wall_geometry.f90).
+ * Elastic collisions of particles with the high-order wall facets, in two
+ * phases. The broad phase (one light thread per particle) applies the
+ * element candidate list, bounding sphere and slab tests of the first
+ * bounce (lpt_broad_phase) and appends the kept particle indices to a
+ * persistent list with one atomic per warp; the counter is the
+ * LPT_ST_NCAND entry of stats. The narrow phase runs the full collision
+ * (lpt_wall_collide_particle, shared with the other device backends in
+ * lpt_wall_intersect.h, a port of lpt_wall_geometry.f90) for the listed
+ * particles only, reading the count on the device, so no host round trip
+ * is needed between the two launches.
  */
 
 #include <lpt/bcknd/device/lpt_wall_intersect.h>
 
+#define LPT_BROAD_THREADS 256
+#define LPT_NARROW_THREADS 128
+
+/*
+ * Broad phase. The loop bound is uniform per block, so whole warps take
+ * part in the ballot (blockDim.x is a multiple of the warp size). Only
+ * fr, el_ptr, el_facets and el_radius of the geometry are read, which
+ * keeps the register count low. The list order depends on the atomic
+ * order, which is irrelevant: every particle is handled independently.
+ */
+template<typename T>
+__global__ void __launch_bounds__(LPT_BROAD_THREADS)
+lpt_wall_broad_kernel(
+    const T * __restrict__ fr,
+    const int * __restrict__ el_ptr,
+    const int * __restrict__ el_facets,
+    const T * __restrict__ el_radius,
+    const int nelv,
+    const int * __restrict__ el_list,
+    const T * __restrict__ x_old,
+    const T * __restrict__ y_old,
+    const T * __restrict__ z_old,
+    const T * __restrict__ x,
+    const T * __restrict__ y,
+    const T * __restrict__ z,
+    const T * __restrict__ d,
+    const int n,
+    int * __restrict__ ids,
+    unsigned int * __restrict__ stats) {
+
+  lpt_wall_geom<T> g;
+  g.xf = 0;
+  g.fr = fr;
+  g.fi = 0;
+  g.zg = 0;
+  g.el_ptr = el_ptr;
+  g.el_facets = el_facets;
+  g.el_radius = el_radius;
+  g.pc = 0;
+  g.pc_depth = 0;
+  g.lx = 0;
+  g.nelv = nelv;
+
+  const int lane = threadIdx.x % warpSize;
+  for (int base = blockIdx.x * blockDim.x; base < n;
+       base += blockDim.x * gridDim.x) {
+    const int p = base + threadIdx.x;
+    bool keep = false;
+    bool reach = false;
+    if (p < n)
+      keep = lpt_broad_phase<T>(g, el_list[p],
+                                mk3(x_old[p], y_old[p], z_old[p]),
+                                mk3(x[p], y[p], z[p]), (T) 0.5 * d[p],
+                                reach);
+    if (reach) atomicAdd(&stats[LPT_ST_REACH], 1u);
+    const unsigned long long mask = __ballot(keep);
+    if (mask != 0ull) {
+      const int leader = __ffsll((unsigned long long) mask) - 1;
+      unsigned int off = 0;
+      if (lane == leader)
+        off = atomicAdd(&stats[LPT_ST_NCAND], (unsigned int) __popcll(mask));
+      off = __shfl(off, leader);
+      if (keep)
+        ids[off + __popcll(mask & ((1ull << lane) - 1ull))] = p;
+    }
+  }
+}
+
+/* Narrow phase over the compacted particle indices */
 template<typename T>
 __global__ void lpt_wall_collide_kernel(
     const T * __restrict__ xf,
@@ -88,7 +164,7 @@ __global__ void lpt_wall_collide_kernel(
     T * __restrict__ acc_z,
     const int lag_len,
     const T e_n,
-    const int n,
+    const int * __restrict__ ids,
     unsigned int * __restrict__ stats) {
 
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -107,7 +183,10 @@ __global__ void lpt_wall_collide_kernel(
   g.lx = lx;
   g.nelv = nelv;
 
-  for (int p = idx; p < n; p += str) {
+  /* Written by the broad phase earlier in the same stream */
+  const int m = (int) stats[LPT_ST_NCAND];
+  for (int j = idx; j < m; j += str) {
+    const int p = ids[j];
     lpt_wall_cnt cnt;
     for (int i = 0; i < LPT_NSTATS; i++) cnt.c[i] = 0;
 
@@ -117,10 +196,10 @@ __global__ void lpt_wall_collide_kernel(
                                  acc_ylag, acc_zlag, acc_xlaglag,
                                  acc_ylaglag, acc_zlaglag, u_old, v_old,
                                  w_old, acc_x, acc_y, acc_z, lag_len, e_n,
-                                 cnt);
+                                 cnt, false);
 
-    /* Most particles never come near a wall: only touch the global
-       counters when something was counted beyond the particle itself. */
+    /* Only touch the global counters when something was counted (the
+       reach diagnostic is counted by the broad phase). */
     for (int i = 0; i < LPT_NSTATS; i++) {
       if (cnt.c[i] == 0) continue;
       atomicAdd(&stats[i], cnt.c[i]);

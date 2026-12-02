@@ -202,6 +202,7 @@ contains
     type(lpt_wall_geometry_t), intent(in) :: wall_geom
     logical, save :: warned_unresolved = .false.
     logical, save :: warned_reach = .false.
+    character(len=LOG_SIZE) :: log_buf
 
     if (.not. warned_unresolved .and. &
          wall_geom%stats%n_unresolved .gt. 0) then
@@ -213,6 +214,18 @@ contains
        warned_reach = .true.
        call neko_warning("lpt wall collisions: a particle moved further " // &
             "than its element size in one step; reduce the time step")
+    end if
+
+    ! Two-phase device search (CUDA, HIP): broad-phase rejection rate of
+    ! this step on rank 0, from the counters gather_stats has read anyway.
+    if (wall_geom%stats%last_tested .gt. 0) then
+       write(log_buf, '(A,I0,A,I0,A,F7.3,A)') &
+            "LPT wall broad phase: kept ", wall_geom%stats%last_kept, &
+            " of ", wall_geom%stats%last_tested, ", rejected ", &
+            100.0_dp * real(wall_geom%stats%last_tested - &
+            wall_geom%stats%last_kept, dp) / &
+            real(wall_geom%stats%last_tested, dp), "% (rank 0)"
+       call neko_log%message(log_buf)
     end if
 
   end subroutine lpt_report_wall_diagnostics

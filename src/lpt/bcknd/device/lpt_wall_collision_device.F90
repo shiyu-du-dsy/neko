@@ -31,7 +31,9 @@
 ! POSSIBILITY OF SUCH DAMAGE.
 !
 !> Device dispatch for the LPT elastic wall collisions with the high-order
-!! wall geometry. CUDA and HIP use one kernel; OpenCL and Metal (at most 31
+!! wall geometry. CUDA and HIP use a broad-phase kernel that compacts the
+!! particles possibly hitting a wall into a persistent index list on the
+!! device, then a narrow-phase kernel for those; OpenCL and Metal (at most 31
 !! buffers per Metal function) use a collision-search kernel that stores
 !! the contact normals and a second kernel that reflects the velocity and
 !! its history.
@@ -39,7 +41,7 @@ module lpt_wall_collision_device
   use vector, only : vector_t
   use utils, only : neko_error
   use device, only : glb_cmd_queue
-  use num_types, only : rp, c_rp
+  use num_types, only : rp, c_rp, i8
   use lpt_wall_geometry, only : lpt_wall_geometry_t
   use, intrinsic :: iso_c_binding, only : c_int, c_ptr, c_associated
   implicit none
@@ -53,7 +55,7 @@ module lpt_wall_collision_device
           z_old, x, y, z, d, u, v, w, u_lag, v_lag, w_lag, u_laglag, &
           v_laglag, w_laglag, acc_xlag, acc_ylag, acc_zlag, acc_xlaglag, &
           acc_ylaglag, acc_zlaglag, u_old, v_old, w_old, acc_x, acc_y, &
-          acc_z, lag_len, e_n, n, stats, strm) &
+          acc_z, lag_len, e_n, n, ids, stats, strm) &
           bind(c, name = 'hip_lpt_wall_collide')
        use, intrinsic :: iso_c_binding
        import :: c_rp
@@ -65,7 +67,7 @@ module lpt_wall_collision_device
        type(c_ptr), value :: w_laglag, acc_xlag, acc_ylag, acc_zlag
        type(c_ptr), value :: acc_xlaglag, acc_ylaglag, acc_zlaglag
        type(c_ptr), value :: u_old, v_old, w_old, acc_x, acc_y, acc_z
-       type(c_ptr), value :: stats, strm
+       type(c_ptr), value :: ids, stats, strm
        integer(c_int) :: pc_depth, lx, nelv, lag_len, n
        real(kind=c_rp) :: e_n
      end subroutine hip_lpt_wall_collide
@@ -78,7 +80,7 @@ module lpt_wall_collision_device
           z_old, x, y, z, d, u, v, w, u_lag, v_lag, w_lag, u_laglag, &
           v_laglag, w_laglag, acc_xlag, acc_ylag, acc_zlag, acc_xlaglag, &
           acc_ylaglag, acc_zlaglag, u_old, v_old, w_old, acc_x, acc_y, &
-          acc_z, lag_len, e_n, n, stats, strm) &
+          acc_z, lag_len, e_n, n, ids, stats, strm) &
           bind(c, name = 'cuda_lpt_wall_collide')
        use, intrinsic :: iso_c_binding
        import :: c_rp
@@ -90,7 +92,7 @@ module lpt_wall_collision_device
        type(c_ptr), value :: w_laglag, acc_xlag, acc_ylag, acc_zlag
        type(c_ptr), value :: acc_xlaglag, acc_ylaglag, acc_zlaglag
        type(c_ptr), value :: u_old, v_old, w_old, acc_x, acc_y, acc_z
-       type(c_ptr), value :: stats, strm
+       type(c_ptr), value :: ids, stats, strm
        integer(c_int) :: pc_depth, lx, nelv, lag_len, n
        real(kind=c_rp) :: e_n
      end subroutine cuda_lpt_wall_collide
@@ -221,6 +223,7 @@ contains
     if (c_associated(g%pc_d)) pc_depth_ = int(g%pc_depth, c_int)
 
 #ifdef HAVE_HIP
+    call g%reserve_candidates(n)
     call hip_lpt_wall_collide(g%xf_d, g%fr_d, g%fi_d, g%zg_d, &
          g%el_ptr_d, g%el_facets_d, g%el_radius_d, g%pc_d, pc_depth_, lx_, &
          nelv_, el_list_d, rst_d, x_old%x_d, y_old%x_d, z_old%x_d, x%x_d, &
@@ -228,8 +231,10 @@ contains
          w_lag%x_d, u_laglag%x_d, v_laglag%x_d, w_laglag%x_d, acc_xlag%x_d, &
          acc_ylag%x_d, acc_zlag%x_d, acc_xlaglag%x_d, acc_ylaglag%x_d, &
          acc_zlaglag%x_d, u_old%x_d, v_old%x_d, w_old%x_d, acc_x%x_d, &
-         acc_y%x_d, acc_z%x_d, lag_len_, e_n_, n_, g%stats_d, strm_)
+         acc_y%x_d, acc_z%x_d, lag_len_, e_n_, n_, g%cand_d, g%stats_d, &
+         strm_)
 #elif HAVE_CUDA
+    call g%reserve_candidates(n)
     call cuda_lpt_wall_collide(g%xf_d, g%fr_d, g%fi_d, g%zg_d, &
          g%el_ptr_d, g%el_facets_d, g%el_radius_d, g%pc_d, pc_depth_, lx_, &
          nelv_, el_list_d, rst_d, x_old%x_d, y_old%x_d, z_old%x_d, x%x_d, &
@@ -237,7 +242,8 @@ contains
          w_lag%x_d, u_laglag%x_d, v_laglag%x_d, w_laglag%x_d, acc_xlag%x_d, &
          acc_ylag%x_d, acc_zlag%x_d, acc_xlaglag%x_d, acc_ylaglag%x_d, &
          acc_zlaglag%x_d, u_old%x_d, v_old%x_d, w_old%x_d, acc_x%x_d, &
-         acc_y%x_d, acc_z%x_d, lag_len_, e_n_, n_, g%stats_d, strm_)
+         acc_y%x_d, acc_z%x_d, lag_len_, e_n_, n_, g%cand_d, g%stats_d, &
+         strm_)
 #elif HAVE_OPENCL
     call g%reserve_scratch(n)
     call opencl_lpt_wall_collide(g%xf_d, g%fr_d, g%fi_d, g%zg_d, &
@@ -268,6 +274,10 @@ contains
     call neko_error('No device backend configured')
 #endif
     call g%gather_stats()
+#if defined(HAVE_HIP) || defined(HAVE_CUDA)
+    g%stats%n_broad_tested = g%stats%n_broad_tested + int(n, i8)
+    g%stats%last_tested = n
+#endif
   end subroutine lpt_wall_collide_device
 
 end module lpt_wall_collision_device

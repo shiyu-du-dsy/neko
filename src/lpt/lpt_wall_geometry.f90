@@ -97,9 +97,11 @@ module lpt_wall_geometry
   !> Number of reals in the packed per-facet device record, see to_device
   !! and lpt_wall_intersect.h.
   integer, public, parameter :: LPT_WALL_NFR = 64
-  !> Number of diagnostic counters kept on the device, in the order of
-  !! lpt_wall_stats_t (and LPT_ST_* in lpt_wall_intersect.h).
-  integer, public, parameter :: LPT_WALL_NSTATS = 2
+  !> Number of counters kept on the device (LPT_ST_* in
+  !! lpt_wall_intersect.h): patches left unresolved, particles exceeding
+  !! the reach, and particles kept by the broad phase (CUDA, HIP), which is
+  !! also the fill level of the compacted index list.
+  integer, public, parameter :: LPT_WALL_NSTATS = 3
   !> Largest lx supported by the device kernels.
   integer, public, parameter :: LPT_WALL_MAX_LX_DEVICE = 16
   !> Number of reals in a cached subpatch bound: bounding-sphere centre (3,
@@ -117,6 +119,12 @@ module lpt_wall_geometry
      integer(kind=i8) :: n_unresolved = 0_i8
      !> Particles exceeding the supported per-step displacement.
      integer(kind=i8) :: n_reach_exceeded = 0_i8
+     !> Particles tested and kept by the broad phase of the two-phase
+     !! device search (CUDA, HIP), in total and in the last launch.
+     integer(kind=i8) :: n_broad_tested = 0_i8
+     integer(kind=i8) :: n_broad_kept = 0_i8
+     integer :: last_tested = 0
+     integer :: last_kept = 0
   end type lpt_wall_stats_t
 
   !> High-order wall facets near the local mesh partition, including copies
@@ -201,6 +209,10 @@ module lpt_wall_geometry
      type(c_ptr) :: hits_d = C_NULL_PTR
      type(c_ptr) :: normals_d = C_NULL_PTR
      integer :: scratch_cap = 0
+     !> Compacted indices of the particles kept by the broad phase (CUDA,
+     !! HIP), for up to cand_cap particles; persistent, grown when needed.
+     type(c_ptr) :: cand_d = C_NULL_PTR
+     integer :: cand_cap = 0
      !> Device copies.
      type(c_ptr) :: xf_d = C_NULL_PTR
      type(c_ptr) :: fr_d = C_NULL_PTR
@@ -226,6 +238,9 @@ module lpt_wall_geometry
      procedure, pass(this) :: pack => lpt_wall_pack
      !> Size the per-particle device scratch of the two-kernel backends.
      procedure, pass(this) :: reserve_scratch => lpt_wall_reserve_scratch
+     !> Size the compacted index list of the two-phase search.
+     procedure, pass(this) :: reserve_candidates => &
+          lpt_wall_reserve_candidates
      !> Add the per-launch device counters to the statistics.
      procedure, pass(this) :: gather_stats => lpt_wall_gather_stats
   end type lpt_wall_geometry_t
@@ -338,6 +353,8 @@ contains
     if (c_associated(this%hits_d)) call device_free(this%hits_d)
     if (c_associated(this%normals_d)) call device_free(this%normals_d)
     this%scratch_cap = 0
+    if (c_associated(this%cand_d)) call device_free(this%cand_d)
+    this%cand_cap = 0
     if (allocated(this%dev_fr)) deallocate(this%dev_fr)
     if (allocated(this%dev_fi)) deallocate(this%dev_fi)
     if (allocated(this%dev_stats)) deallocate(this%dev_stats)
@@ -1823,6 +1840,22 @@ contains
 
   end subroutine lpt_wall_reserve_scratch
 
+  !> Make sure the compacted index list of the two-phase device search
+  !! holds n particles; grown by 50% when too small, so the allocation is
+  !! amortised over the run.
+  subroutine lpt_wall_reserve_candidates(this, n)
+    class(lpt_wall_geometry_t), intent(inout) :: this
+    integer, intent(in) :: n
+    integer :: cap
+
+    if (n .le. this%cand_cap) return
+    if (c_associated(this%cand_d)) call device_free(this%cand_d)
+    cap = max(n, (3 * this%cand_cap) / 2)
+    call device_alloc(this%cand_d, int(cap, c_size_t) * 4_c_size_t)
+    this%cand_cap = cap
+
+  end subroutine lpt_wall_reserve_candidates
+
   !> Add the per-launch device counters to the statistics and reset them on
   !! the device. Called after every launch, so the 32-bit counters cannot
   !! overflow and the warnings are raised in the step they occur.
@@ -1831,11 +1864,14 @@ contains
 
     call device_memcpy(this%dev_stats, this%stats_d, LPT_WALL_NSTATS, &
          DEVICE_TO_HOST, sync = .true.)
+    this%stats%last_kept = this%dev_stats(3)
     if (all(this%dev_stats .eq. 0)) return
     this%stats%n_unresolved = this%stats%n_unresolved + &
          int(this%dev_stats(1), i8)
     this%stats%n_reach_exceeded = this%stats%n_reach_exceeded + &
          int(this%dev_stats(2), i8)
+    this%stats%n_broad_kept = this%stats%n_broad_kept + &
+         int(this%dev_stats(3), i8)
     this%dev_stats = 0
     call device_memcpy(this%dev_stats, this%stats_d, LPT_WALL_NSTATS, &
          HOST_TO_DEVICE, sync = .false.)
