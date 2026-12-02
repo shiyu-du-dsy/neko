@@ -312,7 +312,7 @@ contains
     integer :: pe_counts(6)
     integer :: all_counts(11)
     integer :: last_sweeps
-    real(kind=dp) :: t0, t_loc
+    real(kind=dp) :: t0, t_loc, t_mig
     character(len=256) :: log_buf
     logical :: dev, dev_final
 
@@ -355,7 +355,7 @@ contains
       ! Particles are expected to stay on their owning rank between steps,
       ! so locate them locally first. The resulting rank maps follow the
       ! same contract as find_points.
-      call profiler_start_region('LPT_locate_particles')
+      call profiler_start_region('LPT_localization')
       t_loc = MPI_Wtime()
       pe_counts = 0
       last_sweeps = -1
@@ -373,9 +373,10 @@ contains
          call this%locate_prev_element_first(global_interp, particles, &
               pe_counts, last_sweeps)
       end if
-      call profiler_end_region('LPT_locate_particles')
+      call profiler_end_region('LPT_localization')
       t_loc = MPI_Wtime() - t_loc
 
+      call profiler_start_region('LPT_migration')
       t0 = MPI_Wtime()
       migration_needed = .false.
       do rank = 0, global_interp%pe_size - 1
@@ -403,7 +404,6 @@ contains
       else
          ! Only this rank and its partners take this branch; the exchange
          ! is point-to-point between them.
-         call profiler_start_region('LPT_migrate')
          call plan%init(global_interp, n)
          call plan%migrate_ids(particles%ids)
          call plan%migrate_vector(x)
@@ -436,7 +436,6 @@ contains
               plan%n_old - plan%n_ret - plan%n_out]
          n = plan%n_new
          call this%localize_global_interpolation(global_interp, n)
-         call profiler_end_region('LPT_migrate')
          call this%update_cache(global_interp, particles)
       end if
 
@@ -445,6 +444,8 @@ contains
       all_counts(6:11) = pe_counts
       call MPI_Allreduce(MPI_IN_PLACE, all_counts, 11, MPI_INTEGER, &
            MPI_SUM, NEKO_COMM, ierr)
+      t_mig = MPI_Wtime() - t0
+      call profiler_end_region('LPT_migration')
       counts = all_counts(1:5)
       pe_counts = all_counts(6:11)
       n_global = counts(1) - counts(5)
@@ -462,7 +463,7 @@ contains
       write(log_buf, '(A,I0,A,I0,A,I0,A,I0,A,E10.3)') &
            'LPT migration: retained ', counts(2), ', out ', counts(3), &
            ', in ', counts(4), ', lost ', counts(5), ', time (s, rank 0) ', &
-           MPI_Wtime() - t0
+           t_mig
       call neko_log%message(log_buf)
       call plan%free()
 
@@ -735,7 +736,6 @@ contains
     t0 = MPI_Wtime()
 
     ! 1. Cache lookup and compaction of the guessed particles
-    call profiler_start_region('LPT_cache_lookup')
     m = 0
     if (allocated(this%cache_ids)) then
        do i = 1, min(n, size(this%cache_ids))
@@ -772,11 +772,9 @@ contains
           end if
        end do
     end if
-    call profiler_end_region('LPT_cache_lookup')
     t1 = MPI_Wtime()
 
     ! 2. Newton iteration in the previous elements (batched)
-    call profiler_start_region('LPT_prev_el_newton')
     allocate(rst_g(3, m), res_g(3, m), located(m))
     ! Warm start from the previous reference coordinates (cold guesses,
     ! rst = 0, for invalid cache values)
@@ -785,11 +783,9 @@ contains
     sweeps = -1
     if (m .gt. 0) sweeps = gi%rst_finder%n_sweeps
     this%max_sweeps = max(this%max_sweeps, sweeps)
-    call profiler_end_region('LPT_prev_el_newton')
     t2 = MPI_Wtime()
 
     ! Scatter the accepted locations into the input ordering
-    call profiler_start_region('LPT_prev_el_validate')
     allocate(known(n), el_known(n), rst_known(3, n), res_known(3, n))
     known = .false.
     do k = 1, m
@@ -806,17 +802,14 @@ contains
     pe_counts(3) = count(located)
     pe_counts(5) = count(warm)
     pe_counts(6) = count(warm .and. located)
-    call profiler_end_region('LPT_prev_el_validate')
     deallocate(guess_idx, el_g, xg, yg, zg, rst_g, res_g, located)
     deallocate(rst_guess, warm)
     t3 = MPI_Wtime()
 
     ! 3. Element search (and global search) for the remaining particles
-    call profiler_start_region('LPT_locate_fallback')
     call gi%find_points_local_first(particles%x%x, particles%y%x, &
          particles%z%x, n, known, el_known, rst_known, res_known, n_solves, &
          verbose = .false.)
-    call profiler_end_region('LPT_locate_fallback')
     pe_counts(4) = n_solves
     deallocate(known, el_known, rst_known, res_known)
     this%t_pe(1:4) = [t1 - t0, t2 - t1, t3 - t2, MPI_Wtime() - t3]
@@ -850,7 +843,6 @@ contains
        return
     end if
     t0 = MPI_Wtime()
-    call profiler_start_region('LPT_cache_update')
     n = particles%n
     if (allocated(this%cache_el)) then
        if (size(this%cache_el) .ne. n) deallocate(this%cache_el)
@@ -870,7 +862,6 @@ contains
        this%cache_ids = particles%ids(1:n)
        this%cache_rst = gi%rst_local(:, 1:n)
     end if
-    call profiler_end_region('LPT_cache_update')
     this%t_pe(5) = MPI_Wtime() - t0
   end subroutine update_cache
 
@@ -1023,16 +1014,13 @@ contains
       lim = 1.0_dp + tol
 
       ! 1. Cache preparation and previous-element Newton iteration
-      call profiler_start_region('LPT_cache_prep')
       cnt = 0
       stats = 0
       call device_memcpy(cnt, dws%counts_d, 5, HOST_TO_DEVICE, .false.)
       call device_memcpy(stats, dws%iter_stats_d, 2, HOST_TO_DEVICE, .false.)
       call lpt_locate_prepare(dws%el_d, dws%rst_d, dws%attempt_d, gi%nelv, &
            lim_pad, use_cache, n, dws%counts_d)
-      call profiler_end_region('LPT_cache_prep')
       tp = MPI_Wtime()
-      call profiler_start_region('LPT_prev_el_newton')
       if (use_cache .and. n .gt. 0) then
          ! Device-controlled iteration (G2) where available; per-particle
          ! iteration statistics are accumulated on the device and read back
@@ -1042,11 +1030,9 @@ contains
               dws%resz_d, looped = .true., iter_stats_d = dws%iter_stats_d)
          sweeps = gi%rst_finder%n_sweeps
       end if
-      call profiler_end_region('LPT_prev_el_newton')
       t1 = MPI_Wtime()
 
       ! 2. Device validation and stable compaction of the failed particles
-      call profiler_start_region('LPT_validate_compact')
       call lpt_locate_validate(dws%rst_d, dws%resx_d, dws%resy_d, &
            dws%resz_d, x%x_d, y%x_d, z%x_d, dws%attempt_d, dws%failed_d, &
            lim, tol, 1.0e-12_dp, n, dws%counts_d)
@@ -1065,7 +1051,6 @@ contains
       dws%iter_max = stats(2)
       if (sweeps .ge. 0) this%max_sweeps = max(this%max_sweeps, sweeps)
       m = cnt(4)
-      call profiler_end_region('LPT_validate_compact')
       t2 = MPI_Wtime()
 
       ! 3. Element search for the failed subset (subset-only staging)
@@ -1074,7 +1059,6 @@ contains
       n_solves = 0
       allocate(unres(m))
       if (m .gt. 0) then
-         call profiler_start_region('LPT_stage_failed')
          call dws%reserve_fail(m)
          call device_masked_gather_copy_0(dws%st_x%x_d, x%x_d, dws%idx_d, &
               n, m)
@@ -1090,9 +1074,7 @@ contains
               .false.)
          call device_memcpy(dws%idx_h, dws%idx_d, m + 1, DEVICE_TO_HOST, &
               .true.)
-         call profiler_end_region('LPT_stage_failed')
 
-         call profiler_start_region('LPT_local_fallback')
          allocate(xyz_s(3, m), rst_s(3, m), res_s(3, m), el_s(m), &
               valid_s(m))
          do k = 1, m
@@ -1116,9 +1098,7 @@ contains
                unres(n_unres) = dws%idx_h(k + 1)
             end if
          end do
-         call profiler_end_region('LPT_local_fallback')
 
-         call profiler_start_region('LPT_merge')
          if (n_acc .gt. 0) then
             call device_memcpy(dws%idx_acc, dws%idx_acc_d, n_acc, &
                  HOST_TO_DEVICE, .false.)
@@ -1129,25 +1109,20 @@ contains
             call lpt_locate_scatter(dws%idx_acc_d, dws%el_acc_d, &
                  dws%rst_acc_d, n_acc, dws%el_d, dws%rst_d)
          end if
-         call profiler_end_region('LPT_merge')
          deallocate(xyz_s, rst_s, res_s, el_s, valid_s)
       end if
       t3 = MPI_Wtime()
 
       ! 4. Collective decision: does any rank need the global search?
-      call profiler_start_region('LPT_mpi_decision')
       u_glob(1) = n_unres
       call MPI_Allreduce(MPI_IN_PLACE, u_glob, 1, MPI_INTEGER, MPI_SUM, &
            NEKO_COMM, ierr)
-      call profiler_end_region('LPT_mpi_decision')
       t4 = MPI_Wtime()
       t5 = t4
       if (u_glob(1) .eq. 0) then
          ! Identity maps, element indices (device copy) and interpolation
          ! weights recomputed from the device rst
-         call profiler_start_region('LPT_finalize_local')
          call gi%set_local_locations_device(n, dws%el_d, dws%rst_d)
-         call profiler_end_region('LPT_finalize_local')
          dws%valid = .true.
          dws%n = n
          finalized = .true.
@@ -1156,7 +1131,6 @@ contains
          ! Some rank has particles outside its elements: host path for this
          ! step (full staging), with all locally located particles passed
          ! as known (already validated: zero residual is passed).
-         call profiler_start_region('LPT_global_fallback')
          allocate(el_h(max(n, 1)), rst_h(3, max(n, 1)), res_h(3, max(n, 1)))
          allocate(known(n))
          if (n .gt. 0) then
@@ -1176,7 +1150,6 @@ contains
               rst_h, res_h, verbose = .false.)
          dws%valid = .false.
          deallocate(el_h, rst_h, res_h, known)
-         call profiler_end_region('LPT_global_fallback')
          t5 = MPI_Wtime()
       end if
 
@@ -1214,7 +1187,6 @@ contains
     type(particles_t), intent(inout) :: particles
     integer :: n
 
-    call profiler_start_region('LPT_cache_update')
     n = particles%n
     call this%dws%reserve(n)
     if (n .gt. 0) then
@@ -1225,7 +1197,6 @@ contains
     end if
     this%dws%valid = .true.
     this%dws%n = n
-    call profiler_end_region('LPT_cache_update')
   end subroutine refill_device_cache
 
   !> Device-resident final locations of the n particles (element indices,

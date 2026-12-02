@@ -642,11 +642,10 @@ contains
     real(kind=dp) :: t0
     character(len=LOG_SIZE) :: log_buf
 
-    call profiler_start_region('LPT_migrate_interp')
-
     call this%migration%migrate_particles(this%global_interp, &
          this%periodic_bc, this%inertia, this%particles)
 
+    call profiler_start_region('LPT_interpolation')
     t0 = MPI_Wtime()
 
     call neko_scratch_registry%request(u_fluid, ind(1), &
@@ -673,9 +672,8 @@ contains
     ! Host wall time; device work may still be in flight
     write(log_buf, '(A,E10.3)') 'LPT interpolation: time (s, rank 0) ', &
          MPI_Wtime() - t0
+    call profiler_end_region('LPT_interpolation')
     call neko_log%message(log_buf)
-
-    call profiler_end_region('LPT_migrate_interp')
   end subroutine update_current_rhs
 
   !> Shift one particle history level and store new current values.

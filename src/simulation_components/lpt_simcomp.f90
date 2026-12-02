@@ -38,7 +38,6 @@ module lpt_simcomp
   use time_state, only : time_state_t
   use num_types, only : dp
   use lpt, only : lpt_t
-  use profiler, only : profiler_start_region, profiler_end_region
   implicit none
   private
 
