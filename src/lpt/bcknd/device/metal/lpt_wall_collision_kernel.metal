@@ -114,9 +114,15 @@ typedef struct {
   LPT_G const int *el_ptr;
   LPT_G const int *el_facets;
   LPT_G const real *el_radius;
+  LPT_G const real *pc;  /* (LPT_NPC, nslot, nf) subpatch bounds */
   int lx;
   int nelv;
+  int pc_depth;          /* subdivision depth cached in pc (0: none) */
 } lw_geom;
+
+/* Cached subpatch bound record, see lpt_wall_geometry_t%pcache: centre (3,
+   facet-local), radius, cone axis (3), cone half-angle, slab (2) */
+#define LPT_NPC 10
 
 LPT_INLINE real lw_max(real a, real b) { return a > b ? a : b; }
 LPT_INLINE real lw_min(real a, real b) { return a < b ? a : b; }
@@ -139,6 +145,14 @@ LPT_INLINE real3 lw_add(real3 a, real3 b) {
 }
 LPT_INLINE real3 lw_sub(real3 a, real3 b) {
   return LPT_V3(a.x - b.x, a.y - b.y, a.z - b.z);
+}
+
+/* Offset of the cached bound record of subpatch (dep >= 1, quadtree code
+   cd) of facet f; slots follow patch_slot in lpt_wall_geometry.f90 */
+LPT_INLINE int lw_pc_off(lw_geom g, int f, int dep, int cd) {
+  const int nslot = ((1 << (2 * (g.pc_depth + 1))) - 4) / 3;
+  const int slot = ((1 << (2 * dep)) - 4) / 3 + cd;
+  return LPT_NPC * (nslot * (f - 1) + slot);
 }
 
 LPT_INLINE real lw_fr(lw_geom g, int f, int off) {
@@ -682,13 +696,16 @@ LPT_INLINE void lw_facet_intersect(lw_geom g, int f, real3 x0g, real3 dx,
 
   real boxes[4 * LPT_PATCH_STACK];
   int depth[LPT_PATCH_STACK];
+  int code[LPT_PATCH_STACK];
   int top = 0;
   boxes[0] = -1.0f; boxes[1] = 1.0f; boxes[2] = -1.0f; boxes[3] = 1.0f;
   depth[0] = 0;
+  code[0] = 0;
   while (top >= 0) {
     real box[4];
     for (int i = 0; i < 4; i++) box[i] = boxes[4 * top + i];
     const int dep = depth[top];
+    const int cd = code[top];
     top--;
 
     real3 c, axis;
@@ -700,6 +717,14 @@ LPT_INLINE void lw_facet_intersect(lw_geom g, int f, real3 x0g, real3 dx,
       theta = lw_fr(g, f, LPT_FR_ANGLE);
       slab[0] = lw_fr(g, f, LPT_FR_SLAB);
       slab[1] = lw_fr(g, f, LPT_FR_SLAB + 1);
+    } else if (dep <= g.pc_depth) {
+      const int o = lw_pc_off(g, f, dep, cd);
+      c = LPT_V3(g.pc[o], g.pc[o + 1], g.pc[o + 2]);
+      r = g.pc[o + 3];
+      axis = LPT_V3(g.pc[o + 4], g.pc[o + 5], g.pc[o + 6]);
+      theta = g.pc[o + 7];
+      slab[0] = g.pc[o + 8];
+      slab[1] = g.pc[o + 9];
     } else {
       lw_patch_bounds(g, f, box, &c, &r, &axis, &theta, slab);
     }
@@ -773,6 +798,7 @@ LPT_INLINE void lw_facet_intersect(lw_geom g, int f, real3 x0g, real3 dx,
       for (int k = 0; k < 4; k++) {
         top++;
         depth[top] = dep + 1;
+        code[top] = 4 * cd + k;
         boxes[4 * top] = (k == 0 || k == 2) ? box[0] : sm;
         boxes[4 * top + 1] = (k == 0 || k == 2) ? sm : box[1];
         boxes[4 * top + 2] = (k < 2) ? box[2] : tm;
@@ -906,12 +932,15 @@ kernel void lpt_wall_collide_kernel(device const float *xf [[ buffer(0) ]],
                                     constant int &n [[ buffer(21) ]],
                                     constant float &e_n [[ buffer(22) ]],
                                     constant int &has_rst [[ buffer(23) ]],
+                                    device const float *pc [[ buffer(24) ]],
+                                    constant int &pc_depth [[ buffer(25) ]],
                                     uint idx [[ thread_position_in_grid ]]) {
   if (idx >= (uint) n) return;
   const int p = (int) idx;
   lw_geom g;
   g.xf = xf; g.fr = fr; g.fi = fi; g.zg = zg; g.el_ptr = el_ptr;
   g.el_facets = el_facets; g.el_radius = el_radius; g.lx = lx; g.nelv = nelv;
+  g.pc = pc; g.pc_depth = pc_depth;
 
   uint cnt[LPT_NSTATS];
   for (int i = 0; i < LPT_NSTATS; i++) cnt[i] = 0;

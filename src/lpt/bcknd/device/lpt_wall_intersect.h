@@ -82,6 +82,9 @@
 #define LPT_FR_CX 40      /* 3 x 4, facet-local */
 #define LPT_FR_CN 52      /* 3 x 4 */
 #define LPT_NFR 64
+/* Cached subpatch bound record, see lpt_wall_geometry_t%pcache:
+   centre (3, facet-local), radius, cone axis (3), cone half-angle, slab (2) */
+#define LPT_NPC 10
 
 /* Diagnostic counters, same order as lpt_wall_stats_t on the host */
 #define LPT_ST_UNRESOLVED 0
@@ -134,9 +137,25 @@ struct lpt_wall_geom {
   const int *el_ptr;    /* (nelv + 1), 1-based CSR */
   const int *el_facets; /* 1-based facet indices */
   const T *el_radius;   /* (nelv) */
+  const T *pc;          /* (LPT_NPC, pc_nslot, nf) subpatch bounds, or null */
   int lx;
   int nelv;
+  int pc_depth;         /* subdivision depth cached in pc (0: none) */
 };
+
+/* Number of cached subpatches per facet for a cache depth */
+LPT_DEV int lpt_pc_nslot(int depth) {
+  return ((1 << (2 * (depth + 1))) - 4) / 3;
+}
+
+/* Cached bound record of subpatch (dep >= 1, quadtree code cd) of facet f;
+   slots follow patch_slot in lpt_wall_geometry.f90 (0-based here) */
+template<typename T>
+LPT_DEV const T *pc_of(const lpt_wall_geom<T> &g, int f, int dep, int cd) {
+  const int slot = ((1 << (2 * dep)) - 4) / 3 + cd;
+  return g.pc + (size_t) LPT_NPC *
+    ((size_t) lpt_pc_nslot(g.pc_depth) * (f - 1) + slot);
+}
 
 /* Per-thread counters, added to the global ones once per particle */
 struct lpt_wall_cnt {
@@ -698,12 +717,15 @@ LPT_DEV void lpt_facet_intersect(const lpt_wall_geom<T> &g, int f,
 
   T boxes[LPT_PATCH_STACK][4];
   int depth[LPT_PATCH_STACK];
+  int code[LPT_PATCH_STACK];
   int top = 0;
   boxes[0][0] = -1; boxes[0][1] = 1; boxes[0][2] = -1; boxes[0][3] = 1;
   depth[0] = 0;
+  code[0] = 0;
   while (top >= 0) {
     T box[4] = {boxes[top][0], boxes[top][1], boxes[top][2], boxes[top][3]};
     const int dep = depth[top];
+    const int cd = code[top];
     top--;
 
     lpt_v3<T> c, axis;
@@ -711,6 +733,11 @@ LPT_DEV void lpt_facet_intersect(const lpt_wall_geom<T> &g, int f,
     if (dep == 0) {
       c = cl; r = rec[LPT_FR_RADIUS]; axis = ax0; theta = rec[LPT_FR_ANGLE];
       slab[0] = rec[LPT_FR_SLAB]; slab[1] = rec[LPT_FR_SLAB + 1];
+    } else if (dep <= g.pc_depth) {
+      const T *pb = pc_of(g, f, dep, cd);
+      c = mk3(pb[0], pb[1], pb[2]); r = pb[3];
+      axis = mk3(pb[4], pb[5], pb[6]); theta = pb[7];
+      slab[0] = pb[8]; slab[1] = pb[9];
     } else {
       lpt_patch_bounds(g, f, box, c, r, axis, theta, slab);
     }
@@ -785,6 +812,7 @@ LPT_DEV void lpt_facet_intersect(const lpt_wall_geom<T> &g, int f,
       for (int k = 0; k < 4; k++) {
         top++;
         depth[top] = dep + 1;
+        code[top] = 4 * cd + k;
         for (int i = 0; i < 4; i++) boxes[top][i] = q[k][i];
       }
     }

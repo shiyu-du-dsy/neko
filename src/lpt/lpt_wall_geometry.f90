@@ -65,7 +65,7 @@
 !!   on a grid finer than the GLL grid, enlarged by the largest change
 !!   possible between samples estimated from the sampled derivatives.
 module lpt_wall_geometry
-  use num_types, only : rp, i8
+  use num_types, only : rp, dp, i8
   use math, only : NEKO_EPS
   use fast3d, only : fd_weights_full
   use mesh, only : mesh_t
@@ -73,7 +73,7 @@ module lpt_wall_geometry
   use coefs, only : coef_t
   use utils, only : neko_error
   use comm, only : NEKO_COMM, pe_rank, pe_size, MPI_REAL_PRECISION
-  use mpi_f08, only : MPI_Allgather, MPI_Alltoall, MPI_Alltoallv, &
+  use mpi_f08, only : MPI_Allgather, MPI_Alltoall, MPI_Alltoallv, MPI_Wtime, &
        MPI_INTEGER
   use device, only : device_map, device_memcpy, device_unmap, &
        device_alloc, device_free, HOST_TO_DEVICE, DEVICE_TO_HOST
@@ -102,6 +102,11 @@ module lpt_wall_geometry
   integer, public, parameter :: LPT_WALL_NSTATS = 2
   !> Largest lx supported by the device kernels.
   integer, public, parameter :: LPT_WALL_MAX_LX_DEVICE = 16
+  !> Number of reals in a cached subpatch bound: bounding-sphere centre (3,
+  !! facet-local) and radius, normal-cone axis (3) and half-angle, slab (2).
+  integer, public, parameter :: LPT_WALL_NPC = 10
+  !> Default depth of the subpatch bound cache.
+  integer, public, parameter :: LPT_WALL_PC_DEPTH_DEFAULT = 2
   !> Newton solve outcomes.
   integer, parameter :: NEWTON_CONVERGED = 0, NEWTON_SINGULAR = 1, &
        NEWTON_NOT_CONVERGED = 2, NEWTON_OUTSIDE = 3
@@ -171,6 +176,17 @@ module lpt_wall_geometry
      integer, allocatable :: el_ptr(:)
      !> CSR list of candidate wall facets.
      integer, allocatable :: el_facets(:)
+     !> Subdivision depth up to which the subpatch bounds are cached (0: no
+     !! cache, all subpatch bounds are computed when needed).
+     integer :: pc_depth = 0
+     !> Number of cached subpatches per facet, (4**(pc_depth+1) - 4) / 3.
+     integer :: pc_nslot = 0
+     !> Cached subpatch bounds, (LPT_WALL_NPC, pc_nslot, nf), in the layout
+     !! of patch_bounds' outputs (c, r, axis, theta, slab). Subpatch slots
+     !! follow the quadtree order of the subdivision, see patch_slot.
+     real(kind=rp), allocatable :: pcache(:,:,:)
+     !> Host wall time of building the cache (s).
+     real(kind=rp) :: pc_time = 0.0_rp
      !> Counters.
      type(lpt_wall_stats_t) :: stats
      !> Packed per-facet data for the device kernels, (LPT_WALL_NFR, nf)
@@ -193,6 +209,7 @@ module lpt_wall_geometry
      type(c_ptr) :: el_ptr_d = C_NULL_PTR
      type(c_ptr) :: el_facets_d = C_NULL_PTR
      type(c_ptr) :: el_radius_d = C_NULL_PTR
+     type(c_ptr) :: pc_d = C_NULL_PTR
      type(c_ptr) :: stats_d = C_NULL_PTR
    contains
      !> Initialise from the mesh and a mask of wall facets.
@@ -225,21 +242,31 @@ contains
   !! Wall facets are also stored at their images, so that collisions of
   !! particles crossing a periodic boundary in the same step are found
   !! before the particle is wrapped.
+  !! @param patch_cache_depth Subdivision depth (0 to PATCH_MAX_DEPTH) up to
+  !! which the subpatch bounds of every stored facet are computed once here
+  !! instead of in every intersection search; 0 disables the cache.
+  !! Defaults to LPT_WALL_PC_DEPTH_DEFAULT.
   subroutine lpt_wall_geometry_init(this, msh, dm_Xh, coef, wall_facet_mask, &
-       images)
+       images, patch_cache_depth)
     class(lpt_wall_geometry_t), intent(inout) :: this
     type(mesh_t), intent(in) :: msh
     type(dofmap_t), intent(in) :: dm_Xh
     type(coef_t), intent(in) :: coef
     logical, intent(in) :: wall_facet_mask(:,:)
     real(kind=rp), intent(in), optional :: images(:,:)
+    integer, intent(in), optional :: patch_cache_depth
     real(kind=rp), allocatable :: xloc(:,:,:,:), oloc(:), transforms(:,:)
     integer, allocatable :: eloc(:), floc(:)
-    integer :: e, facet, nloc, lx, m
+    integer :: e, facet, nloc, lx, m, pc_depth
 
     call this%free()
     if (msh%gdim .ne. 3) then
        call neko_error("lpt curved wall collisions require a 3D mesh")
+    end if
+    pc_depth = LPT_WALL_PC_DEPTH_DEFAULT
+    if (present(patch_cache_depth)) pc_depth = patch_cache_depth
+    if (pc_depth .lt. 0 .or. pc_depth .gt. PATCH_MAX_DEPTH) then
+       call neko_error("lpt wall_patch_cache_depth must be in [0, 4]")
     end if
     call coef%require_facets('lpt wall collisions')
 
@@ -280,6 +307,7 @@ contains
        this%ffacet(1:nloc) = floc(1:nloc)
     end if
     call finalize_facets(this)
+    call build_patch_cache(this, pc_depth)
     call build_candidates(this, msh%nelv)
 
     deallocate(xloc, oloc)
@@ -303,6 +331,7 @@ contains
     if (c_associated(this%el_radius_d)) then
        call device_unmap(this%el_radius, this%el_radius_d)
     end if
+    if (c_associated(this%pc_d)) call device_unmap(this%pcache, this%pc_d)
     if (c_associated(this%stats_d)) then
        call device_unmap(this%dev_stats, this%stats_d)
     end if
@@ -336,6 +365,10 @@ contains
     if (allocated(this%el_radius)) deallocate(this%el_radius)
     if (allocated(this%el_ptr)) deallocate(this%el_ptr)
     if (allocated(this%el_facets)) deallocate(this%el_facets)
+    if (allocated(this%pcache)) deallocate(this%pcache)
+    this%pc_depth = 0
+    this%pc_nslot = 0
+    this%pc_time = 0.0_rp
     this%lx = 0
     this%n_facets = 0
     this%n_local_facets = 0
@@ -1060,7 +1093,8 @@ contains
     real(kind=rp) :: a_in, a_out, dxn(3), cosang, sth, st0(2), al0, xg(3)
     real(kind=rp) :: xs(3), xt(3), ng(3), den, st(2), al, nrm(3), tol_st
     real(kind=rp) :: tol_al, sm, tm
-    integer :: depth(PATCH_STACK), top, dep, iters, status, k
+    integer :: depth(PATCH_STACK), code(PATCH_STACK), top, dep, iters
+    integer :: status, k, cd, slot
     logical :: hit, graph, ok, subdivide, valid
 
     found = .false.
@@ -1093,9 +1127,11 @@ contains
     top = 1
     boxes(:, 1) = [-1.0_rp, 1.0_rp, -1.0_rp, 1.0_rp]
     depth(1) = 0
+    code(1) = 0
     do while (top .ge. 1)
        box = boxes(:, top)
        dep = depth(top)
+       cd = code(top)
        top = top - 1
 
        if (dep .eq. 0) then
@@ -1104,6 +1140,13 @@ contains
           axis = this%cone_axis(:, f)
           theta = this%cone_angle(f)
           slab = this%slab(:, f)
+       else if (dep .le. this%pc_depth) then
+          slot = patch_slot(dep, cd)
+          c = this%pcache(1:3, slot, f)
+          r = this%pcache(4, slot, f)
+          axis = this%pcache(5:7, slot, f)
+          theta = this%pcache(8, slot, f)
+          slab = this%pcache(9:10, slot, f)
        else
           call patch_bounds(this, f, box, c, r, axis, theta, slab)
        end if
@@ -1185,6 +1228,7 @@ contains
           do k = 1, 4
              top = top + 1
              depth(top) = dep + 1
+             code(top) = 4 * cd + (k - 1)
              select case (k)
              case (1)
                 boxes(:, top) = [box(1), sm, box(3), tm]
@@ -1748,6 +1792,12 @@ contains
     call device_map(this%el_radius, this%el_radius_d, size(this%el_radius))
     call device_memcpy(this%el_radius, this%el_radius_d, &
          size(this%el_radius), HOST_TO_DEVICE, sync = .false.)
+    ! Subpatch bound cache, uploaded once and read-only afterwards.
+    if (this%pc_depth .gt. 0) then
+       call device_map(this%pcache, this%pc_d, size(this%pcache))
+       call device_memcpy(this%pcache, this%pc_d, size(this%pcache), &
+            HOST_TO_DEVICE, sync = .false.)
+    end if
     call device_map(this%dev_stats, this%stats_d, LPT_WALL_NSTATS)
     call device_memcpy(this%dev_stats, this%stats_d, LPT_WALL_NSTATS, &
          HOST_TO_DEVICE, sync = .true.)
@@ -1791,6 +1841,79 @@ contains
          HOST_TO_DEVICE, sync = .false.)
 
   end subroutine lpt_wall_gather_stats
+
+  !> Slot (1-based) of the subpatch with quadtree code cd at depth dep >= 1
+  !! in the cache. The children of a patch with code cd have the codes
+  !! 4 cd + k, k = 0..3 in the order the subdivision pushes them: lower s
+  !! half and lower t half, upper s / lower t, lower s / upper t, upper s /
+  !! upper t. Depth d occupies the slots (4**d - 4)/3 + 1 to (4**(d+1) - 4)/3.
+  pure function patch_slot(dep, cd) result(slot)
+    integer, intent(in) :: dep, cd
+    integer :: slot
+
+    slot = (4**dep - 4) / 3 + cd + 1
+
+  end function patch_slot
+
+  !> Parameter box of the subpatch with quadtree code cd at depth dep,
+  !! obtained by the same halvings as in the subdivision (exact in binary).
+  pure subroutine patch_box(dep, cd, box)
+    integer, intent(in) :: dep, cd
+    real(kind=rp), intent(out) :: box(4)
+    real(kind=rp) :: sm, tm
+    integer :: l, k
+
+    box = [-1.0_rp, 1.0_rp, -1.0_rp, 1.0_rp]
+    do l = 1, dep
+       k = mod(cd / 4**(dep - l), 4)
+       sm = 0.5_rp * (box(1) + box(2))
+       tm = 0.5_rp * (box(3) + box(4))
+       select case (k)
+       case (0)
+          box = [box(1), sm, box(3), tm]
+       case (1)
+          box = [sm, box(2), box(3), tm]
+       case (2)
+          box = [box(1), sm, tm, box(4)]
+       case default
+          box = [sm, box(2), tm, box(4)]
+       end select
+    end do
+
+  end subroutine patch_box
+
+  !> Compute the bounds of all subpatches of depth 1 to depth of every
+  !! stored facet (local, halo and periodic images) with patch_bounds, the
+  !! same computation as during the search, so that a cached bound equals
+  !! the one the search would compute.
+  subroutine build_patch_cache(this, depth)
+    type(lpt_wall_geometry_t), intent(inout) :: this
+    integer, intent(in) :: depth
+    real(kind=rp) :: box(4)
+    real(kind=dp) :: t0
+    integer :: f, dep, cd, slot
+
+    this%pc_depth = depth
+    this%pc_nslot = (4**(depth + 1) - 4) / 3
+    if (depth .eq. 0) return
+    t0 = MPI_Wtime()
+    allocate(this%pcache(LPT_WALL_NPC, this%pc_nslot, &
+         max(this%n_facets, 1)))
+    this%pcache = 0.0_rp
+    do f = 1, this%n_facets
+       do dep = 1, depth
+          do cd = 0, 4**dep - 1
+             slot = patch_slot(dep, cd)
+             call patch_box(dep, cd, box)
+             call patch_bounds(this, f, box, this%pcache(1:3, slot, f), &
+                  this%pcache(4, slot, f), this%pcache(5:7, slot, f), &
+                  this%pcache(8, slot, f), this%pcache(9:10, slot, f))
+          end do
+       end do
+    end do
+    this%pc_time = real(MPI_Wtime() - t0, rp)
+
+  end subroutine build_patch_cache
 
   !> Per-element candidate facet lists in CSR form. A facet is a candidate
   !! of element e if its bounding sphere comes within two element radii of

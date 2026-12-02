@@ -58,7 +58,8 @@ module lpt
   use lpt_migrate, only : lpt_migrate_t, LPT_MIGRATE_TO_OWNER, &
        LPT_MIGRATE_NONE
   use lpt_output, only : lpt_output_t
-  use lpt_wall_geometry, only : lpt_wall_geometry_t
+  use lpt_wall_geometry, only : lpt_wall_geometry_t, LPT_WALL_NPC, &
+       LPT_WALL_PC_DEPTH_DEFAULT
   use neko_config, only : NEKO_BCKND_DEVICE
   use comm, only : pe_rank, NEKO_COMM
   use mpi_f08, only : MPI_Allreduce, MPI_INTEGER, MPI_SUM, MPI_Wtime
@@ -106,6 +107,8 @@ module lpt
      logical :: elastic_wall_enabled = .false.
      integer, allocatable :: wall_zone_indices(:)
      logical, allocatable :: wall_facet_mask(:, :)
+     !> Subdivision depth up to which the wall subpatch bounds are cached.
+     integer :: wall_patch_cache_depth = LPT_WALL_PC_DEPTH_DEFAULT
      !> High-order wall geometry for the CPU collision handling.
      type(lpt_wall_geometry_t) :: wall_geom
      type(time_state_t) :: lpt_time
@@ -246,6 +249,8 @@ contains
     this%v_field => neko_registry%get_field_by_name("v")
     this%w_field => neko_registry%get_field_by_name("w")
 
+    call json_get_or_default(json, "wall_patch_cache_depth", &
+         this%wall_patch_cache_depth, LPT_WALL_PC_DEPTH_DEFAULT)
     if (case%params%valid_path("case.fluid.wall_zone_indices")) then
        call json_get(case%params, "case.fluid.wall_zone_indices", &
             this%wall_zone_indices)
@@ -288,7 +293,7 @@ contains
          real(kind=rp), allocatable :: images(:,:)
          call lpt_wall_periodic_images(this%periodic_bc, images)
          call this%wall_geom%init(this%msh, this%dm_Xh, this%coef, &
-              this%wall_facet_mask, images)
+              this%wall_facet_mask, images, this%wall_patch_cache_depth)
        end block
        if (NEKO_BCKND_DEVICE .eq. 1) call this%wall_geom%to_device()
     end if
@@ -1241,6 +1246,17 @@ contains
     if (this%elastic_wall_enabled) then
        write(log_buf, '(A,I0)') "Elastic wall zones configured: ", &
             size(this%wall_zone_indices)
+       call neko_log%message(log_buf)
+       ! Two lines, each within LOG_SIZE.
+       write(log_buf, '(A,I0,A,I0,A,I0,A)') &
+            "Wall patch cache: depth ", this%wall_geom%pc_depth, ", ", &
+            this%wall_geom%pc_nslot, " subpatches x ", &
+            this%wall_geom%n_facets, " facets"
+       call neko_log%message(log_buf)
+       write(log_buf, '(A,F0.3,A,ES9.2,A)') "Wall patch cache: ", &
+            real(LPT_WALL_NPC * this%wall_geom%pc_nslot, dp) * &
+            this%wall_geom%n_facets * storage_size(1.0_rp) / 8 / 1024**2, &
+            " MiB, built in ", this%wall_geom%pc_time, " s (rank 0)"
        call neko_log%message(log_buf)
     end if
     write(log_buf, '(A,I0)') "Local particles on rank 0 at init: ", &

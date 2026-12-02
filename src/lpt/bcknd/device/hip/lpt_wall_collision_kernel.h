@@ -52,6 +52,8 @@ __global__ void lpt_wall_collide_kernel(
     const int * __restrict__ el_ptr,
     const int * __restrict__ el_facets,
     const T * __restrict__ el_radius,
+    const T * __restrict__ pc,
+    const int pc_depth,
     const int lx,
     const int nelv,
     const int * __restrict__ el_list,
@@ -100,6 +102,8 @@ __global__ void lpt_wall_collide_kernel(
   g.el_ptr = el_ptr;
   g.el_facets = el_facets;
   g.el_radius = el_radius;
+  g.pc = pc;
+  g.pc_depth = pc ? pc_depth : 0;
   g.lx = lx;
   g.nelv = nelv;
 

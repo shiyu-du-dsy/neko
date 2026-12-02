@@ -57,7 +57,8 @@ void metal_lpt_wall_collide(void *xf, void *fr, void *fi, void *zg,
                             void *x_old, void *y_old, void *z_old,
                             void *x, void *y, void *z, void *d,
                             void *hits, void *normals, void *stats,
-                            int *n, float *e_n, int *has_rst, void *strm) {
+                            int *n, float *e_n, int *has_rst, void *pc,
+                            int *pc_depth, void *strm) {
   if (*n < 1) return;
 
   const int lx_r = *lx;
@@ -67,6 +68,9 @@ void metal_lpt_wall_collide(void *xf, void *fr, void *fi, void *zg,
   const int has_rst_r = *has_rst;
   /* rst is only read when has_rst is set, but needs a valid buffer */
   if (rst == NULL) rst = x;
+  /* pc is only read when pc_depth > 0, but needs a valid buffer */
+  const int pc_depth_r = pc != NULL ? *pc_depth : 0;
+  if (pc == NULL) pc = fr;
 
   id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>) strm;
 
@@ -97,6 +101,8 @@ void metal_lpt_wall_collide(void *xf, void *fr, void *fi, void *zg,
       [enc setBytes:&n_r length:sizeof(int) atIndex:21];
       [enc setBytes:&e_n_r length:sizeof(float) atIndex:22];
       [enc setBytes:&has_rst_r length:sizeof(int) atIndex:23];
+      [enc setBuffer:(__bridge id<MTLBuffer>) pc offset:0 atIndex:24];
+      [enc setBytes:&pc_depth_r length:sizeof(int) atIndex:25];
     }, (NSUInteger) n_r);
 }
 

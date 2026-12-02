@@ -43,6 +43,7 @@ extern "C" {
   void hip_lpt_wall_collide(
       void *xf, void *fr, void *fi, void *zg,
       void *el_ptr, void *el_facets, void *el_radius,
+      void *pc, int *pc_depth,
       int *lx, int *nelv, void *el_list, void *rst,
       void *x_old, void *y_old, void *z_old,
       void *x, void *y, void *z,
@@ -67,6 +68,7 @@ extern "C" {
         nblcks, nthrds, 0, strm,
           (real *) xf, (real *) fr, (int *) fi, (real *) zg,
           (int *) el_ptr, (int *) el_facets, (real *) el_radius,
+          (real *) pc, *pc_depth,
           *lx, *nelv, (int *) el_list, (real *) rst,
           (real *) x_old, (real *) y_old, (real *) z_old,
           (real *) x, (real *) y, (real *) z,
