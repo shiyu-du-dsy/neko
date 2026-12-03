@@ -432,8 +432,12 @@ LPT_DEV int lpt_newton(const lpt_wall_geom<T> &g, int f, lpt_v3<T> x0,
   alpha = lpt_clamp(alpha0, (T) -0.5, (T) 1.5);
   iters = 0;
 
+  /* Residual: point and normal only (first derivatives). The normal
+     derivatives of the exact Jacobian (a > 0) are evaluated once per
+     Newton step at the current iterate, not at line-search trials or at
+     an iterate where the iteration stops (see newton_intersect). */
   lpt_v3<T> x, xs, xt, ns, nt;
-  if (!lpt_frame(g, f, s, t, x, xs, xt, n, exact, ns, nt))
+  if (!lpt_frame(g, f, s, t, x, xs, xt, n, false, ns, nt))
     return LPT_NEWTON_SINGULAR;
   lpt_v3<T> fv = x0 + alpha * dx - x + a * n;
   T fn = nrm3(fv);
@@ -442,6 +446,10 @@ LPT_DEV int lpt_newton(const lpt_wall_geom<T> &g, int f, lpt_v3<T> x0,
     iters = it;
     if (fn <= tolh) return LPT_NEWTON_CONVERGED;
 
+    if (exact && a > (T) 0) {
+      lpt_v3<T> xd, nd;
+      lpt_frame(g, f, s, t, xd, xs, xt, nd, true, ns, nt);
+    }
     lpt_v3<T> c1 = dx, c2 = (T) -1 * xs, c3 = (T) -1 * xt;
     if (exact && a > (T) 0) {
       c2 = c2 + a * ns;
@@ -463,7 +471,7 @@ LPT_DEV int lpt_newton(const lpt_wall_geom<T> &g, int f, lpt_v3<T> x0,
       atry = lpt_clamp(alpha + lam * d1, (T) -0.5, (T) 1.5);
       stry = lpt_clamp(s + lam * d2, lo[0], hi[0]);
       ttry = lpt_clamp(t + lam * d3, lo[1], hi[1]);
-      oktry = lpt_frame(g, f, stry, ttry, xtry, xstry, xttry, ntry, exact,
+      oktry = lpt_frame(g, f, stry, ttry, xtry, xstry, xttry, ntry, false,
                         nstry, nttry);
       if (oktry) {
         ftry = x0 + atry * dx - xtry + a * ntry;
@@ -480,7 +488,7 @@ LPT_DEV int lpt_newton(const lpt_wall_geom<T> &g, int f, lpt_v3<T> x0,
     const T stepn = lpt_max(fabs(atry - alpha),
                             lpt_max(fabs(stry - s), fabs(ttry - t)));
     alpha = atry; s = stry; t = ttry;
-    x = xtry; xs = xstry; xt = xttry; n = ntry; ns = nstry; nt = nttry;
+    x = xtry; xs = xstry; xt = xttry; n = ntry;
     fv = ftry; fn = fntry;
     if (stepn <= (T) 100 * eps && fn <= (T) 16 * tolf)
       return LPT_NEWTON_CONVERGED;
@@ -500,15 +508,37 @@ LPT_DEV void lpt_edge_st(int k, double u, double &s, double &t) {
   }
 }
 
+/* edge_point: 1D contraction over the lx nodes of the edge with the single
+   non-zero weight w of the fixed end node n0 (-1 or 1), term by term the
+   tensor-product evaluation of lpt_eval2 (the omitted terms are exact
+   zeros). One weight array, reused for both directions. */
 template<typename T>
 LPT_DEV void lpt_edge_point(const lpt_wall_geom<T> &g, int f, int k, T u,
                             lpt_v3<T> &e, lpt_v3<T> &ep, lpt_v3<T> &epp) {
-  double s, t;
-  lpt_edge_st(k, (double) u, s, t);
-  lpt_v3<T> xs, xt, xss, xst, xtt;
-  lpt_eval2(g, f, (T) s, (T) t, e, xs, xt, xss, xst, xtt);
-  if (k <= 2) { ep = xt; epp = xtt; }
-  else { ep = xs; epp = xss; }
+  double c[LPT_WALL_MAX_LX][3];
+  const int n0 = (k == 1 || k == 3) ? 1 : g.lx;
+  lpt_fd_weights<T>((T) (n0 == 1 ? -1 : 1), g.zg, g.lx, 0, c);
+  const T w = (T) c[n0 - 1][0];
+  lpt_fd_weights<T>(u, g.zg, g.lx, 2, c);
+  e = mk3<T>(0, 0, 0); ep = e; epp = e;
+  if (k <= 2) {
+    /* s = -1 or 1, along t: node column n0 */
+    for (int b = 1; b <= g.lx; b++) {
+      const lpt_v3<T> p = w * xf_node(g, f, n0, b);
+      e = e + (T) c[b - 1][0] * p;
+      ep = ep + (T) c[b - 1][1] * p;
+      epp = epp + (T) c[b - 1][2] * p;
+    }
+  } else {
+    /* t = -1 or 1, along s: node row n0 */
+    for (int a = 1; a <= g.lx; a++) {
+      const lpt_v3<T> p = xf_node(g, f, a, n0);
+      e = e + (T) c[a - 1][0] * p;
+      ep = ep + (T) c[a - 1][1] * p;
+      epp = epp + (T) c[a - 1][2] * p;
+    }
+    e = w * e; ep = w * ep; epp = w * epp;
+  }
 }
 
 template<typename T>

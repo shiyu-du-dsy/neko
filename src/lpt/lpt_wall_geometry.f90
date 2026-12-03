@@ -1095,8 +1095,8 @@ contains
     real(kind=rp) :: c3(3)
     real(kind=rp) :: det, dscale, d(3), x(3), xs(3), xt(3), ns(3), nt(3)
     real(kind=rp) :: sttry(2), atry, ftry(3), fntry, xtry(3), ntry(3), lam
-    real(kind=rp) :: xst_(3), xtt_(3), nstry(3), nttry(3), c23(3), stepn
-    logical :: ok, oktry
+    real(kind=rp) :: xst_(3), xtt_(3), c23(3), stepn, xd(3), nd(3)
+    logical :: ok, oktry, okd
     integer :: it, ih
 
     ext = 0.5_rp * max(box(2) - box(1), box(4) - box(3))
@@ -1111,13 +1111,11 @@ contains
 
     ns = 0.0_rp
     nt = 0.0_rp
-    nstry = 0.0_rp
-    nttry = 0.0_rp
-    if (exact) then
-       call surface_frame(this, f, st, x, xs, xt, nrm, ok, ns, nt)
-    else
-       call surface_frame(this, f, st, x, xs, xt, nrm, ok)
-    end if
+    ! The residual needs only the point and the normal (first derivatives).
+    ! The normal derivatives of the exact Jacobian (a > 0) are evaluated
+    ! once per Newton step at the current iterate, not at line-search
+    ! trials or at an iterate where the iteration stops.
+    call surface_frame(this, f, st, x, xs, xt, nrm, ok)
     if (.not. ok) then
        status = NEWTON_SINGULAR
        return
@@ -1134,6 +1132,9 @@ contains
           return
        end if
 
+       if (exact .and. a .gt. 0.0_rp) then
+          call surface_frame(this, f, st, xd, xs, xt, nd, okd, ns, nt)
+       end if
        c1 = dx
        c2 = -xs
        c3 = -xt
@@ -1158,12 +1159,7 @@ contains
        do ih = 1, NEWTON_MAX_HALVINGS
           atry = max(-0.5_rp, min(1.5_rp, alpha + lam * d(1)))
           sttry = max(lo, min(hi, st + lam * d(2:3)))
-          if (exact) then
-             call surface_frame(this, f, sttry, xtry, xst_, xtt_, ntry, &
-                  oktry, nstry, nttry)
-          else
-             call surface_frame(this, f, sttry, xtry, xst_, xtt_, ntry, oktry)
-          end if
+          call surface_frame(this, f, sttry, xtry, xst_, xtt_, ntry, oktry)
           if (oktry) then
              ftry = x0 + atry * dx - xtry + a * ntry
              fntry = norm2(ftry)
@@ -1188,8 +1184,6 @@ contains
        xs = xst_
        xt = xtt_
        nrm = ntry
-       ns = nstry
-       nt = nttry
        fv = ftry
        fn = fntry
        if (stepn .le. 100.0_rp * NEKO_EPS .and. fn .le. 16.0_rp * tolf) then
@@ -1651,21 +1645,48 @@ contains
 
   end function edge_st
 
-  !> Point, first and second derivative of edge k of facet f at u.
+  !> Point, first and second derivative of edge k of facet f at u. The
+  !! fixed facet coordinate is the end node n0 (-1 or 1) of the GLL grid,
+  !! where the Lagrange weights of all other nodes vanish exactly, so only
+  !! the lx nodes of the edge contribute: a 1D contraction with the single
+  !! weight w of n0, term by term the tensor-product evaluation of
+  !! eval_local (the omitted terms are exact zeros).
   subroutine edge_point(this, f, k, u, e, ep, epp)
     type(lpt_wall_geometry_t), intent(in) :: this
     integer, intent(in) :: f, k
     real(kind=rp), intent(in) :: u
     real(kind=rp), intent(out) :: e(3), ep(3), epp(3)
-    real(kind=rp) :: xs(3), xt(3), xss(3), xst(3), xtt(3)
+    real(kind=rp) :: cw(this%lx, 0:0), cu(this%lx, 0:2), w, p(3)
+    integer :: i, n0, lx
 
-    call eval_local(this, f, edge_st(k, u), e, xs, xt, xss, xst, xtt)
+    lx = this%lx
+    n0 = lx
+    if (k .eq. 1 .or. k .eq. 3) n0 = 1
+    call fd_weights_full(merge(-1.0_rp, 1.0_rp, n0 .eq. 1), this%zg, &
+         lx - 1, 0, cw)
+    w = cw(n0, 0)
+    call fd_weights_full(u, this%zg, lx - 1, 2, cu)
+    e = 0.0_rp
+    ep = 0.0_rp
+    epp = 0.0_rp
     if (k .le. 2) then
-       ep = xt
-       epp = xtt
+       ! s = -1 or 1, along t: node column n0.
+       do i = 1, lx
+          p = this%xf(:, n0, i, f) * w
+          e = e + p * cu(i, 0)
+          ep = ep + p * cu(i, 1)
+          epp = epp + p * cu(i, 2)
+       end do
     else
-       ep = xs
-       epp = xss
+       ! t = -1 or 1, along s: node row n0.
+       do i = 1, lx
+          e = e + this%xf(:, i, n0, f) * cu(i, 0)
+          ep = ep + this%xf(:, i, n0, f) * cu(i, 1)
+          epp = epp + this%xf(:, i, n0, f) * cu(i, 2)
+       end do
+       e = e * w
+       ep = ep * w
+       epp = epp * w
     end if
 
   end subroutine edge_point
