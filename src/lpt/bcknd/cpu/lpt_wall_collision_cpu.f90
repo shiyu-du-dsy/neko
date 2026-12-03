@@ -83,12 +83,6 @@ contains
     real(kind=rp) :: p1(3), nrm(3)
     integer :: i, k, n_hits
 
-    ! Per-call filter statistics, counted by collide.
-    wall_geom%stats%last_tested = n
-    wall_geom%stats%last_kept = 0
-    wall_geom%stats%last_obb_rej = 0
-    wall_geom%stats%last_bounced = 0
-
     do i = 1, n
        if (el_list(i) .lt. 0) cycle
 

@@ -109,11 +109,9 @@ module lpt_wall_geometry
   integer, public, parameter :: LPT_WALL_NFR = 72
   !> Number of counters kept on the device (LPT_ST_* in
   !! lpt_wall_intersect.h): patches left unresolved, particles exceeding
-  !! the reach, and (CUDA, HIP) particles kept by the broad phase, which is
-  !! also the fill level of the compacted index list, particles rejected by
-  !! the facet oriented bounding box test, and particles with at least one
-  !! wall hit.
-  integer, public, parameter :: LPT_WALL_NSTATS = 5
+  !! the reach, and (CUDA, HIP) the fill level of the compacted index list
+  !! of the broad phase.
+  integer, public, parameter :: LPT_WALL_NSTATS = 3
   !> Largest lx supported by the device kernels.
   integer, public, parameter :: LPT_WALL_MAX_LX_DEVICE = 16
   !> Number of reals in a cached subpatch bound: bounding-sphere centre (3,
@@ -131,19 +129,6 @@ module lpt_wall_geometry
      integer(kind=i8) :: n_unresolved = 0_i8
      !> Particles exceeding the supported per-step displacement.
      integer(kind=i8) :: n_reach_exceeded = 0_i8
-     !> Particles tested and kept by the broad phase of the two-phase
-     !! device search (CUDA, HIP), in total and in the last launch.
-     integer(kind=i8) :: n_broad_tested = 0_i8
-     integer(kind=i8) :: n_broad_kept = 0_i8
-     integer :: last_tested = 0
-     integer :: last_kept = 0
-     !> Particles of the last collision call (CUDA, HIP and CPU) rejected
-     !! because the first-bounce path misses the oriented bounding box
-     !! (grown by a) of every candidate facet, and particles with at least
-     !! one wall hit. last_kept less last_bounced met a box without hitting
-     !! the wall.
-     integer :: last_obb_rej = 0
-     integer :: last_bounced = 0
   end type lpt_wall_stats_t
 
   !> High-order wall facets near the local mesh partition, including copies
@@ -877,6 +862,39 @@ contains
 
   end function obb_path_miss
 
+  !> Lazy, division-free form of obb_path_miss for the box of facet f
+  !! (lpt_obb_reject_fast in lpt_wall_intersect.h): true if, on one box
+  !! axis, the interval spanned by the projections of the path endpoints
+  !! xc and xc + dx is disjoint from the box interval grown by a + tol.
+  !! The cone axis is tested first, then obb_t1, then the second tangent,
+  !! each only when the previous axis did not reject. Rejects a subset of
+  !! what obb_path_miss rejects; tol must cover the round-off of the
+  !! projections.
+  pure logical function obb_fast_miss(this, f, xc, dx, a, tol) result(miss)
+    type(lpt_wall_geometry_t), intent(in) :: this
+    integer, intent(in) :: f
+    real(kind=rp), intent(in) :: xc(3), dx(3), a, tol
+    real(kind=rp) :: w, u0, u1, t2(3)
+
+    miss = .true.
+    w = a + tol
+    u0 = dot_product(xc, this%cone_axis(:, f))
+    u1 = u0 + dot_product(dx, this%cone_axis(:, f))
+    if (max(u0, u1) .lt. this%slab(1, f) - w .or. &
+         min(u0, u1) .gt. this%slab(2, f) + w) return
+    u0 = dot_product(xc, this%obb_t1(:, f))
+    u1 = u0 + dot_product(dx, this%obb_t1(:, f))
+    if (max(u0, u1) .lt. this%obb_lat(1, f) - w .or. &
+         min(u0, u1) .gt. this%obb_lat(2, f) + w) return
+    t2 = cross(this%cone_axis(:, f), this%obb_t1(:, f))
+    u0 = dot_product(xc, t2)
+    u1 = u0 + dot_product(dx, t2)
+    if (max(u0, u1) .lt. this%obb_lat(3, f) - w .or. &
+         min(u0, u1) .gt. this%obb_lat(4, f) + w) return
+    miss = .false.
+
+  end function obb_fast_miss
+
   !> Bounding sphere and normal cone of the patch box = [s0,s1] x [t0,t1]
   !! of facet f. The surface is sampled on (2 lx - 1)^2 points of the box;
   !! the sphere radius is the largest sampled distance from the sample mean
@@ -1226,10 +1244,8 @@ contains
   !! intersection only if it is earlier by more than this (default 0). At
   !! smooth facet junctions both coincide, and the surface normal is the
   !! better conditioned one.
-  !! @param stage Diagnostics: 0 if the path misses the oriented bounding
-  !! box of the facet (grown by a), 1 if it meets it.
   subroutine lpt_wall_facet_intersect(this, f, x0g, dx, a, st_guess, &
-       have_guess, alpha, found, nc, is_rim, alpha_tie, stage)
+       have_guess, alpha, found, nc, is_rim, alpha_tie)
     class(lpt_wall_geometry_t), intent(inout) :: this
     integer, intent(in) :: f
     real(kind=rp), intent(in) :: x0g(3), dx(3), a, st_guess(2)
@@ -1239,7 +1255,6 @@ contains
     real(kind=rp), intent(out) :: nc(3)
     logical, intent(out), optional :: is_rim
     real(kind=rp), intent(in), optional :: alpha_tie
-    integer, intent(out), optional :: stage
     real(kind=rp) :: al_r, nc_r(3), tie, x0(3), cl(3)
     logical :: fd_r
     real(kind=rp) :: boxes(4, PATCH_STACK), box(4), c(3), r, axis(3), theta
@@ -1254,11 +1269,16 @@ contains
     found = .false.
     nc = 0.0_rp
     if (present(is_rim)) is_rim = .false.
-    if (present(stage)) stage = 0
     if (norm2(dx) .le. 0.0_rp) return
     ! Facet-local coordinates.
     x0 = x0g - this%origin(:, f)
     cl = this%center(:, f) - this%origin(:, f)
+    ! Cheap rejection by the oriented bounding box (endpoint intervals,
+    ! widened by its round-off, ~eps of the coordinates involved) before
+    ! the exact clipping below and any other work.
+    if (obb_fast_miss(this, f, x0 - cl, dx, a, 64.0_rp * NEKO_EPS * &
+         (sum(abs(x0 - cl)) + sum(abs(dx)) + 2.0_rp * this%radius(f) + &
+         abs(a)))) return
     dxn = dx / norm2(dx)
     tol_st = 1.0e3_rp * NEKO_EPS
     tol_al = 64.0_rp * NEKO_EPS * this%scale(f) / norm2(dx)
@@ -1268,7 +1288,6 @@ contains
          [this%slab(1, f), this%obb_lat(1, f), this%obb_lat(3, f)], &
          [this%slab(2, f), this%obb_lat(2, f), this%obb_lat(4, f)], a, &
          0.0_rp)) return
-    if (present(stage)) stage = 1
 
     ! Edge and corner contacts of a finite sphere; they lie within a of
     ! the facet and so pass the same filters.
@@ -1795,7 +1814,7 @@ contains
     real(kind=rp), intent(in), optional :: rst_old(3)
     real(kind=rp) :: q0(3), q1(3), dx(3), r(3), nc(3), nbest(3), alpha
     real(kind=rp) :: rn, st_guess(2), tol_off, al_c, a_tie
-    integer :: k, f, fbest, bounce, stage, stage_p
+    integer :: k, f, fbest, bounce
     logical :: found, have_guess, rim, rim_best
 
     n_hits = 0
@@ -1807,9 +1826,6 @@ contains
        this%stats%n_reach_exceeded = this%stats%n_reach_exceeded + 1_i8
     end if
 
-    ! Furthest filter stage passed by a candidate facet on the first
-    ! bounce (diagnostics, see lpt_wall_stats_t; -1: no motion).
-    stage_p = -1
     q0 = p0
     q1 = p1
     do bounce = 1, LPT_WALL_MAX_BOUNCES + 1
@@ -1834,8 +1850,7 @@ contains
           al_c = alpha
           if (rim_best) al_c = alpha + a_tie
           call this%intersect(f, q0, dx, a, st_guess, have_guess, al_c, &
-               found, nc, rim, a_tie, stage)
-          if (bounce .eq. 1) stage_p = max(stage_p, stage)
+               found, nc, rim, a_tie)
           if (found) then
              if (rim .and. .not. rim_best) then
                 found = al_c .lt. alpha - a_tie
@@ -1871,14 +1886,6 @@ contains
     end do
 
     p1 = q1
-
-    select case (stage_p)
-    case (0)
-       this%stats%last_obb_rej = this%stats%last_obb_rej + 1
-    case (1)
-       this%stats%last_kept = this%stats%last_kept + 1
-    end select
-    if (n_hits .gt. 0) this%stats%last_bounced = this%stats%last_bounced + 1
 
   end subroutine lpt_wall_collide
 
@@ -2017,16 +2024,11 @@ contains
 
     call device_memcpy(this%dev_stats, this%stats_d, LPT_WALL_NSTATS, &
          DEVICE_TO_HOST, sync = .true.)
-    this%stats%last_kept = this%dev_stats(3)
-    this%stats%last_obb_rej = this%dev_stats(4)
-    this%stats%last_bounced = this%dev_stats(5)
     if (all(this%dev_stats .eq. 0)) return
     this%stats%n_unresolved = this%stats%n_unresolved + &
          int(this%dev_stats(1), i8)
     this%stats%n_reach_exceeded = this%stats%n_reach_exceeded + &
          int(this%dev_stats(2), i8)
-    this%stats%n_broad_kept = this%stats%n_broad_kept + &
-         int(this%dev_stats(3), i8)
     this%dev_stats = 0
     call device_memcpy(this%dev_stats, this%stats_d, LPT_WALL_NSTATS, &
          HOST_TO_DEVICE, sync = .false.)

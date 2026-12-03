@@ -99,17 +99,12 @@ lpt_wall_broad_kernel(
     const int p = base + threadIdx.x;
     bool keep = false;
     bool reach = false;
-    int stage = -1;
     if (p < n)
       keep = lpt_broad_phase<T>(g, el_list[p],
                                 mk3(x_old[p], y_old[p], z_old[p]),
                                 mk3(x[p], y[p], z[p]), (T) 0.5 * d[p],
-                                reach, stage);
+                                reach);
     if (reach) atomicAdd(&stats[LPT_ST_REACH], 1u);
-    /* Particles rejected by the oriented bounding box test */
-    const unsigned long long m_obb = __ballot(stage == 0);
-    if (lane == 0 && m_obb != 0ull)
-      atomicAdd(&stats[LPT_ST_OBB_REJ], (unsigned int) __popcll(m_obb));
     const unsigned long long mask = __ballot(keep);
     if (mask != 0ull) {
       const int leader = __ffsll((unsigned long long) mask) - 1;
@@ -195,15 +190,13 @@ __global__ void lpt_wall_collide_kernel(
     lpt_wall_cnt cnt;
     for (int i = 0; i < LPT_NSTATS; i++) cnt.c[i] = 0;
 
-    const int n_hits =
-      lpt_wall_collide_particle<T>(g, p, el_list, rst, x_old, y_old, z_old,
-                                   x, y, z, d, u, v, w, u_lag, v_lag, w_lag,
-                                   u_laglag, v_laglag, w_laglag, acc_xlag,
-                                   acc_ylag, acc_zlag, acc_xlaglag,
-                                   acc_ylaglag, acc_zlaglag, u_old, v_old,
-                                   w_old, acc_x, acc_y, acc_z, lag_len, e_n,
-                                   cnt, false);
-    if (n_hits > 0) atomicAdd(&stats[LPT_ST_BOUNCED], 1u);
+    lpt_wall_collide_particle<T>(g, p, el_list, rst, x_old, y_old, z_old,
+                                 x, y, z, d, u, v, w, u_lag, v_lag, w_lag,
+                                 u_laglag, v_laglag, w_laglag, acc_xlag,
+                                 acc_ylag, acc_zlag, acc_xlaglag,
+                                 acc_ylaglag, acc_zlaglag, u_old, v_old,
+                                 w_old, acc_x, acc_y, acc_z, lag_len, e_n,
+                                 cnt, false);
 
     /* Only touch the global counters when something was counted (the
        reach diagnostic is counted by the broad phase). */

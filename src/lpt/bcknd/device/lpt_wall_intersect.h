@@ -92,13 +92,9 @@
 #define LPT_ST_UNRESOLVED 0
 #define LPT_ST_REACH 1
 #define LPT_NSTATS 2
-/* Device counters after the diagnostic ones (CUDA, HIP): particles kept by
-   the broad phase (also the fill level of the compacted index list),
-   particles rejected by the facet oriented bounding box test, and
-   particles with at least one wall hit (narrow phase) */
+/* Device counter after the diagnostic ones (CUDA, HIP): particles kept by
+   the broad phase, also the fill level of the compacted index list */
 #define LPT_ST_NCAND 2
-#define LPT_ST_OBB_REJ 3
-#define LPT_ST_BOUNCED 4
 
 template<typename T> LPT_DEV T lpt_eps();
 template<> LPT_DEV float lpt_eps<float>() { return 1.1920929e-7f; }
@@ -962,10 +958,9 @@ LPT_DEV void lpt_reflect(T &vx, T &vy, T &vz, lpt_v3<T> n, T e_n) {
   vz -= vn * n.z;
 }
 
-/* Body of the per-particle kernel, shared by CUDA, HIP and host tests;
-   returns the number of wall hits */
+/* Body of the per-particle kernel, shared by CUDA, HIP and host tests */
 template<typename T>
-LPT_DEV int lpt_wall_collide_particle(
+LPT_DEV void lpt_wall_collide_particle(
     const lpt_wall_geom<T> &g, int p, const int *el_list, const T *rst,
     const T *x_old, const T *y_old, const T *z_old, T *x, T *y, T *z,
     const T *d, T *u, T *v, T *w, T *u_lag, T *v_lag, T *w_lag,
@@ -973,7 +968,7 @@ LPT_DEV int lpt_wall_collide_particle(
     T *acc_zlag, T *acc_xlaglag, T *acc_ylaglag, T *acc_zlaglag,
     T *u_old, T *v_old, T *w_old, T *acc_x, T *acc_y, T *acc_z,
     int lag_len, T e_n, lpt_wall_cnt &cnt, bool count_reach = true) {
-  if (el_list[p] < 0) return 0;
+  if (el_list[p] < 0) return;
   lpt_v3<T> p1 = mk3(x[p], y[p], z[p]);
   lpt_v3<T> normals[LPT_WALL_MAX_BOUNCES];
   const int n_hits = lpt_collide(g, el_list[p] + 1,
@@ -998,7 +993,44 @@ LPT_DEV int lpt_wall_collide_particle(
       lpt_reflect(acc_xlaglag[p], acc_ylaglag[p], acc_zlaglag[p], nn, e_n);
     }
   }
-  return n_hits;
+}
+
+/*
+ * Lazy broad-phase form of lpt_obb_miss: true if the path xc -> xc + dx
+ * certainly misses the oriented bounding box of the facet record rec
+ * grown by a + tol. On each box axis, the projections of the two path
+ * endpoints span an interval; a segment that meets the box overlaps the
+ * box interval on every axis, so a disjoint interval proves a miss (the
+ * separating axis test over the three box face normals). Axes in order of
+ * expected rejection: the cone axis (distance from the wall), then t1,
+ * then t2 = axis x t1, each loaded or built only when the previous axis
+ * did not reject. No divisions, square roots or clipping. Misses only a
+ * subset of what lpt_obb_miss misses (more false positives, no false
+ * negatives); tol must cover the round-off of the projections, ~8 eps L.
+ */
+template<typename T>
+LPT_DEV bool lpt_obb_reject_fast(const T *rec, lpt_v3<T> xc, lpt_v3<T> dx,
+                                 T a, T tol) {
+  const T w = a + tol;
+  const lpt_v3<T> ax = mk3(rec[LPT_FR_AXIS], rec[LPT_FR_AXIS + 1],
+                           rec[LPT_FR_AXIS + 2]);
+  T u0 = dot3(xc, ax);
+  T u1 = u0 + dot3(dx, ax);
+  if (lpt_max(u0, u1) < rec[LPT_FR_SLAB] - w ||
+      lpt_min(u0, u1) > rec[LPT_FR_SLAB + 1] + w)
+    return true;
+  const lpt_v3<T> t1 = mk3(rec[LPT_FR_T1], rec[LPT_FR_T1 + 1],
+                           rec[LPT_FR_T1 + 2]);
+  u0 = dot3(xc, t1);
+  u1 = u0 + dot3(dx, t1);
+  if (lpt_max(u0, u1) < rec[LPT_FR_LAT] - w ||
+      lpt_min(u0, u1) > rec[LPT_FR_LAT + 1] + w)
+    return true;
+  const lpt_v3<T> t2 = cross3(ax, t1);
+  u0 = dot3(xc, t2);
+  u1 = u0 + dot3(dx, t2);
+  return lpt_max(u0, u1) < rec[LPT_FR_LAT + 2] - w ||
+    lpt_min(u0, u1) > rec[LPT_FR_LAT + 3] + w;
 }
 
 /*
@@ -1010,25 +1042,23 @@ LPT_DEV int lpt_wall_collide_particle(
  * work (rim tests included); without a first hit there is no further
  * bounce, so nothing else is skipped.
  *
- * The tests are widened beyond their round-off, so a particle that the
- * full search could hit is never rejected, whatever the rounding of
- * either kernel; the narrow phase repeats the exact test. The box
- * coordinates are computed to ~eps L (L bounds |x0 - c|, |dx|, the box
- * extents and a), so the box is grown by a further 64 eps L.
+ * The box test is the lazy endpoint-interval form (lpt_obb_reject_fast),
+ * which rejects a subset of what the exact clipping of the narrow phase
+ * (lpt_obb_miss) rejects. It is widened beyond its round-off, so a
+ * particle that the full search could hit is never rejected, whatever the
+ * rounding of either kernel: the box coordinates are computed to ~eps L
+ * (L bounds |x0 - c|, |dx|, the box extents and a), so the box is grown
+ * by a further 64 eps L.
  *
  * Also flags the reach diagnostic exactly as lpt_collide does, which the
  * narrow phase then skips (count_reach = false). Of g, only fr, el_ptr,
  * el_facets, el_radius and nelv are read.
- *
- * stage (diagnostics): -1 no owner element, candidate facet or motion;
- * 0 rejected by the box test of every candidate facet; 1 kept.
  */
 template<typename T>
 LPT_DEV bool lpt_broad_phase(const lpt_wall_geom<T> &g, int el0,
                              lpt_v3<T> p0, lpt_v3<T> p1, T a,
-                             bool &reach, int &stage) {
+                             bool &reach) {
   reach = false;
-  stage = -1;
   const int el = el0 + 1;
   if (el0 < 0 || el > g.nelv) return false;
   const int k0 = g.el_ptr[el - 1];
@@ -1038,7 +1068,6 @@ LPT_DEV bool lpt_broad_phase(const lpt_wall_geom<T> &g, int el0,
   const T dxl = nrm3(dx);
   if (dxl + a > g.el_radius[el - 1]) reach = true;
   if (!(dxl > (T) 0)) return false;
-  stage = 0;
 
   const T eps = lpt_eps<T>();
   const T dl1 = fabs(dx.x) + fabs(dx.y) + fabs(dx.z);
@@ -1054,8 +1083,7 @@ LPT_DEV bool lpt_broad_phase(const lpt_wall_geom<T> &g, int el0,
        its extents are bounded by twice the radius */
     const T L = fabs(xc.x) + fabs(xc.y) + fabs(xc.z) + dl1 +
       (T) 2 * rec[LPT_FR_RADIUS] + fabs(a);
-    if (lpt_obb_miss(rec, xc, dx, a, (T) 64 * eps * L)) continue;
-    stage = 1;
+    if (lpt_obb_reject_fast(rec, xc, dx, a, (T) 64 * eps * L)) continue;
     return true;
   }
   return false;

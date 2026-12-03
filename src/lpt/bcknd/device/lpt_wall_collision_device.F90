@@ -274,10 +274,6 @@ contains
     call neko_error('No device backend configured')
 #endif
     call g%gather_stats()
-#if defined(HAVE_HIP) || defined(HAVE_CUDA)
-    g%stats%n_broad_tested = g%stats%n_broad_tested + int(n, i8)
-    g%stats%last_tested = n
-#endif
   end subroutine lpt_wall_collide_device
 
 end module lpt_wall_collision_device

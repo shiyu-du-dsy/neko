@@ -202,7 +202,6 @@ contains
     type(lpt_wall_geometry_t), intent(in) :: wall_geom
     logical, save :: warned_unresolved = .false.
     logical, save :: warned_reach = .false.
-    character(len=200) :: filt_buf
 
     if (.not. warned_unresolved .and. &
          wall_geom%stats%n_unresolved .gt. 0) then
@@ -214,21 +213,6 @@ contains
        warned_reach = .true.
        call neko_warning("lpt wall collisions: a particle moved further " // &
             "than its element size in one step; reduce the time step")
-    end if
-
-    ! Filter statistics of this step on rank 0 (CPU, CUDA, HIP): particles
-    ! rejected by the facet oriented bounding box test, passing it, and of
-    ! those with a wall hit and without one. The remainder had no candidate facet, no
-    ! owner element or no motion.
-    if (wall_geom%stats%last_tested .gt. 0) then
-       associate(st => wall_geom%stats)
-         write(filt_buf, '(A,I0,A,I0,A,I0,A,I0,A,I0,A)') &
-              "LPT wall: tested ", st%last_tested, ", obb rejected ", &
-              st%last_obb_rej, ", passed ", st%last_kept, " (bounced ", &
-              st%last_bounced, &
-              ", no hit ", st%last_kept - st%last_bounced, ") (rank 0)"
-       end associate
-       call neko_log%message(filt_buf)
     end if
 
   end subroutine lpt_report_wall_diagnostics
