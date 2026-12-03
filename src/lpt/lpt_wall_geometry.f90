@@ -1289,15 +1289,6 @@ contains
          [this%slab(2, f), this%obb_lat(2, f), this%obb_lat(4, f)], a, &
          0.0_rp)) return
 
-    ! Edge and corner contacts of a finite sphere; they lie within a of
-    ! the facet and so pass the same filters.
-    tie = 0.0_rp
-    if (present(alpha_tie)) tie = alpha_tie
-    al_r = alpha
-    fd_r = .false.
-    nc_r = 0.0_rp
-    if (a .gt. 0.0_rp) call rim_intersect(this, f, x0, dx, a, al_r, fd_r, nc_r)
-
     top = 1
     boxes(:, 1) = [-1.0_rp, 1.0_rp, -1.0_rp, 1.0_rp]
     depth(1) = 0
@@ -1417,11 +1408,31 @@ contains
        end if
     end do
 
-    if (fd_r .and. (.not. found .or. al_r .lt. alpha - tie)) then
-       alpha = al_r
-       nc = nc_r
-       found = .true.
-       if (present(is_rim)) is_rim = .true.
+    ! Edge and corner contacts of a finite sphere, after the surface; they
+    ! lie within a of the facet and so pass the same filters. A rim contact
+    ! replaces a surface contact only if earlier by more than the tie
+    ! tolerance, so once a surface contact is known, alpha - tie bounds the
+    ! rim search (the input alpha otherwise). Every rim candidate is
+    ! computed independently of the bound, which only discards the later
+    ! ones: the result is that of searching the rim up to the input alpha
+    ! and then comparing with the surface contact.
+    if (a .gt. 0.0_rp) then
+       tie = 0.0_rp
+       if (present(alpha_tie)) tie = alpha_tie
+       al_r = alpha
+       if (found) al_r = alpha - tie
+       fd_r = .false.
+       nc_r = 0.0_rp
+       ! Rim contacts have alpha >= 0: nothing can be earlier than al_r <= 0.
+       if (al_r .gt. 0.0_rp) then
+          call rim_intersect(this, f, x0, dx, a, al_r, fd_r, nc_r)
+       end if
+       if (fd_r) then
+          alpha = al_r
+          nc = nc_r
+          found = .true.
+          if (present(is_rim)) is_rim = .true.
+       end if
     end if
 
   contains
@@ -1455,7 +1466,9 @@ contains
   !! contact is the entry into the sphere of radius a around the corner.
   !! Only contacts of a sphere approaching the edge from the fluid side of
   !! the facet count; contacts over the facet interior are always preceded
-  !! by the offset-surface intersection.
+  !! by the offset-surface intersection. A corner entered at or after alpha,
+  !! and an edge whose bounding sphere (grown by a) the path enters only
+  !! after alpha, are skipped before any further work.
   subroutine rim_intersect(this, f, x0, dx, a, alpha, found, nc)
     type(lpt_wall_geometry_t), intent(inout) :: this
     integer, intent(in) :: f

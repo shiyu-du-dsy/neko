@@ -750,11 +750,6 @@ LPT_DEV void lpt_facet_intersect(const lpt_wall_geom<T> &g, int f,
   T hmax;
   T a_in, a_out;
 
-  T al_r = alpha;
-  bool fd_r = false;
-  lpt_v3<T> nc_r = mk3<T>(0, 0, 0);
-  if (a > (T) 0) lpt_rim(g, f, x0, dx, a, al_r, fd_r, nc_r, cnt);
-
   T boxes[LPT_PATCH_STACK][4];
   int depth[LPT_PATCH_STACK];
   int code[LPT_PATCH_STACK];
@@ -858,11 +853,20 @@ LPT_DEV void lpt_facet_intersect(const lpt_wall_geom<T> &g, int f,
     }
   }
 
-  if (fd_r && (!found || al_r < alpha - tie)) {
-    alpha = al_r;
-    nc = nc_r;
-    found = true;
-    is_rim = true;
+  /* Edge and corner contacts after the surface, bounded by alpha - tie
+     once a surface contact is known, by the input alpha otherwise (see
+     lpt_wall_facet_intersect); rim contacts have alpha >= 0 */
+  if (a > (T) 0) {
+    T al_r = found ? alpha - tie : alpha;
+    bool fd_r = false;
+    lpt_v3<T> nc_r = mk3<T>(0, 0, 0);
+    if (al_r > (T) 0) lpt_rim(g, f, x0, dx, a, al_r, fd_r, nc_r, cnt);
+    if (fd_r) {
+      alpha = al_r;
+      nc = nc_r;
+      found = true;
+      is_rim = true;
+    }
   }
 }
 
