@@ -95,7 +95,8 @@ static inline real3 lw_v3(real a, real b, real c) { return real3(a, b, c); }
 #define LPT_FR_EB 36
 #define LPT_FR_CX 40
 #define LPT_FR_CN 52
-#define LPT_NFR 64
+/* 64..71: oriented bounding box, not used by this backend */
+#define LPT_NFR 72
 
 #define LPT_ST_UNRESOLVED 0
 #define LPT_ST_REACH 1

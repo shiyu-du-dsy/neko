@@ -100,6 +100,8 @@ neko_fortran_SOURCES = \
 	mesh/octree.f90\
 	mesh/search_tree/aabb.f90\
 	mesh/aabb_tree.f90\
+	mesh/search_tree/obb.f90\
+	mesh/obb_tree.f90\
 	mesh/tet_mesh.f90\
 	mesh/tri_mesh.f90\
 	mesh/intersection_detector.f90\

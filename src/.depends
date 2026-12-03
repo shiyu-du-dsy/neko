@@ -97,6 +97,8 @@ mesh/mesh.lo : mesh/mesh.f90 common/log.lo mesh/curve.lo adt/uset.lo comm/crysta
 mesh/octree.lo : mesh/octree.f90 common/utils.lo mesh/point.lo config/num_types.lo 
 mesh/search_tree/aabb.lo : mesh/search_tree/aabb.f90 common/utils.lo mesh/tet_mesh.lo mesh/tri_mesh.lo mesh/mesh.lo mesh/hex.lo mesh/tet.lo mesh/quad.lo mesh/tri.lo mesh/point.lo mesh/element.lo config/num_types.lo 
 mesh/aabb_tree.lo : mesh/aabb_tree.f90 common/utils.lo adt/stack.lo config/num_types.lo mesh/tri.lo mesh/search_tree/aabb.lo 
+mesh/search_tree/obb.lo : mesh/search_tree/obb.f90 common/utils.lo config/num_types.lo 
+mesh/obb_tree.lo : mesh/obb_tree.f90 common/utils.lo adt/stack.lo config/num_types.lo mesh/search_tree/obb.lo 
 mesh/tet_mesh.lo : mesh/tet_mesh.f90 common/utils.lo mesh/point.lo mesh/tet.lo mesh/mesh.lo 
 mesh/tri_mesh.lo : mesh/tri_mesh.f90 mesh/point.lo mesh/tri.lo 
 mesh/intersection_detector.lo : mesh/intersection_detector.f90 adt/stack.lo common/utils.lo mesh/point.lo mesh/hex.lo mesh/mesh.lo mesh/aabb_tree.lo config/num_types.lo 
@@ -414,7 +416,7 @@ simulation_components/lpt_simcomp.lo : simulation_components/lpt_simcomp.f90 com
 lpt/lpt_migration.lo : lpt/lpt_migration.f90 lpt/bcknd/device/lpt_locate_device.lo math/bcknd/device/device_math.lo config/neko_config.lo adt/stack.lo common/log.lo common/profiler.lo common/particles.lo registries/scratch_registry.lo device/device.lo math/vector.lo comm/comm.lo lpt/lpt_periodic_bc.lo global_interpolation/global_interpolation_comm.lo global_interpolation/global_interpolation.lo config/num_types.lo 
 lpt/bcknd/device/lpt_locate_device.lo : lpt/bcknd/device/lpt_locate_device.F90 device/device.lo common/utils.lo config/num_types.lo 
 lpt/lpt_wall_collision.lo : lpt/lpt_wall_collision.f90 common/utils.lo device/device.lo lpt/lpt_wall_geometry.lo lpt/bcknd/device/lpt_wall_collision_device.lo lpt/bcknd/cpu/lpt_wall_collision_cpu.lo config/neko_config.lo lpt/lpt.lo 
-lpt/lpt_wall_geometry.lo : lpt/lpt_wall_geometry.f90 device/device.lo comm/comm.lo common/utils.lo sem/coef.lo sem/dofmap.lo mesh/mesh.lo math/fast3d.lo math/math.lo config/num_types.lo 
+lpt/lpt_wall_geometry.lo : lpt/lpt_wall_geometry.f90 device/device.lo comm/comm.lo adt/stack.lo mesh/obb_tree.lo mesh/search_tree/obb.lo common/utils.lo sem/coef.lo sem/dofmap.lo mesh/mesh.lo math/fast3d.lo math/math.lo config/num_types.lo 
 simulation_components/curl_simcomp.lo : simulation_components/curl_simcomp.f90 common/utils.lo common/time_based_controller.lo registries/scratch_registry.lo device/device.lo simulation_components/field_writer.lo common/json_utils.lo io/fld_file_output.lo case.lo math/operators.lo common/time_state.lo field/field.lo registries/registry.lo simulation_components/simulation_component.lo config/num_types.lo 
 simulation_components/divergence_simcomp.lo : simulation_components/divergence_simcomp.f90 common/utils.lo common/time_based_controller.lo simulation_components/field_writer.lo common/json_utils.lo case.lo math/operators.lo common/time_state.lo field/field.lo registries/registry.lo simulation_components/simulation_component.lo config/num_types.lo 
 simulation_components/weak_gradient_simcomp.lo : simulation_components/weak_gradient_simcomp.f90 common/time_based_controller.lo common/utils.lo simulation_components/field_writer.lo common/json_utils.lo io/fld_file_output.lo case.lo common/time_state.lo math/operators.lo field/field.lo registries/registry.lo simulation_components/simulation_component.lo config/num_types.lo 

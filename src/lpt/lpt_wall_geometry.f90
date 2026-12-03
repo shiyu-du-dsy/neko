@@ -64,6 +64,13 @@
 !! - Bounding spheres and normal cones of patches are computed from samples
 !!   on a grid finer than the GLL grid, enlarged by the largest change
 !!   possible between samples estimated from the sampled derivatives.
+!!
+!! Each facet is also enclosed in an oriented bounding box (obb_t) with
+!! one axis along its normal-cone axis (extent: the slab) and two tangent
+!! axes (extents: the lateral ranges), finite in all directions. The first
+!! test of a facet is the path, grown by the particle radius, against this
+!! box; the candidate facets of each element are found with an obb_tree_t
+!! over the boxes of all facets.
 module lpt_wall_geometry
   use num_types, only : rp, dp, i8
   use math, only : NEKO_EPS
@@ -72,6 +79,9 @@ module lpt_wall_geometry
   use dofmap, only : dofmap_t
   use coefs, only : coef_t
   use utils, only : neko_error
+  use obb, only : obb_t
+  use obb_tree, only : obb_tree_t
+  use stack, only : stack_i4_t
   use comm, only : NEKO_COMM, pe_rank, pe_size, MPI_REAL_PRECISION
   use mpi_f08, only : MPI_Allgather, MPI_Alltoall, MPI_Alltoallv, MPI_Wtime, &
        MPI_INTEGER
@@ -96,12 +106,14 @@ module lpt_wall_geometry
   integer, parameter :: PATCH_STACK = 3 * PATCH_MAX_DEPTH + 2
   !> Number of reals in the packed per-facet device record, see to_device
   !! and lpt_wall_intersect.h.
-  integer, public, parameter :: LPT_WALL_NFR = 64
+  integer, public, parameter :: LPT_WALL_NFR = 72
   !> Number of counters kept on the device (LPT_ST_* in
   !! lpt_wall_intersect.h): patches left unresolved, particles exceeding
-  !! the reach, and particles kept by the broad phase (CUDA, HIP), which is
-  !! also the fill level of the compacted index list.
-  integer, public, parameter :: LPT_WALL_NSTATS = 3
+  !! the reach, and (CUDA, HIP) particles kept by the broad phase, which is
+  !! also the fill level of the compacted index list, particles rejected by
+  !! the facet oriented bounding box test, and particles with at least one
+  !! wall hit.
+  integer, public, parameter :: LPT_WALL_NSTATS = 5
   !> Largest lx supported by the device kernels.
   integer, public, parameter :: LPT_WALL_MAX_LX_DEVICE = 16
   !> Number of reals in a cached subpatch bound: bounding-sphere centre (3,
@@ -125,6 +137,13 @@ module lpt_wall_geometry
      integer(kind=i8) :: n_broad_kept = 0_i8
      integer :: last_tested = 0
      integer :: last_kept = 0
+     !> Particles of the last collision call (CUDA, HIP and CPU) rejected
+     !! because the first-bounce path misses the oriented bounding box
+     !! (grown by a) of every candidate facet, and particles with at least
+     !! one wall hit. last_kept less last_bounced met a box without hitting
+     !! the wall.
+     integer :: last_obb_rej = 0
+     integer :: last_bounced = 0
   end type lpt_wall_stats_t
 
   !> High-order wall facets near the local mesh partition, including copies
@@ -163,6 +182,14 @@ module lpt_wall_geometry
      !> Range of (X - center) . cone_axis over each facet (a slab enclosing
      !! the surface), (2, n_facets).
      real(kind=rp), allocatable :: slab(:,:)
+     !> First tangent axis of the oriented bounding box of each facet, unit
+     !! and normal to cone_axis; the second is cone_axis x obb_t1,
+     !! (3, n_facets).
+     real(kind=rp), allocatable :: obb_t1(:,:)
+     !> Ranges of (X - center) . obb_t1 and (X - center) . obb_t2 over each
+     !! facet, (4, n_facets): together with slab they span the oriented
+     !! bounding box of the facet.
+     real(kind=rp), allocatable :: obb_lat(:,:)
      !> Length of the chord of each edge, (4, n_facets).
      real(kind=rp), allocatable :: edge_len(:,:)
      !> Corner points and outward normals, (3, 4, n_facets).
@@ -372,6 +399,8 @@ contains
     if (allocated(this%cone_axis)) deallocate(this%cone_axis)
     if (allocated(this%cone_angle)) deallocate(this%cone_angle)
     if (allocated(this%slab)) deallocate(this%slab)
+    if (allocated(this%obb_t1)) deallocate(this%obb_t1)
+    if (allocated(this%obb_lat)) deallocate(this%obb_lat)
     if (allocated(this%corner_x)) deallocate(this%corner_x)
     if (allocated(this%corner_n)) deallocate(this%corner_n)
     if (allocated(this%edge_len)) deallocate(this%edge_len)
@@ -683,7 +712,7 @@ contains
     allocate(this%center(3, nf), this%radius(nf), this%scale(nf))
     allocate(this%origin(3, nf))
     allocate(this%cone_axis(3, nf), this%cone_angle(nf), this%planar(nf))
-    allocate(this%slab(2, nf))
+    allocate(this%slab(2, nf), this%obb_t1(3, nf), this%obb_lat(4, nf))
     allocate(this%corner_x(3, 4, nf), this%corner_n(3, 4, nf))
     allocate(this%edge_len(4, nf), this%edge_c(3, 4, nf))
     allocate(this%edge_r(4, nf), this%edge_bulge(4, nf))
@@ -739,9 +768,114 @@ contains
           this%cone_angle(f) = 0.0_rp
           this%slab(:, f) = dot_product(x - cloc, n0) + [-dev, dev]
        end if
+
+       ! Oriented bounding box: lateral axes and extents around cone_axis.
+       call facet_lateral(this, f, cloc, this%cone_axis(:, f), &
+            this%obb_t1(:, f), this%obb_lat(:, f))
     end do
 
   end subroutine finalize_facets
+
+  !> Lateral part of the oriented bounding box of facet f: a unit axis t1
+  !! normal to axis (the mean s tangent, projected), t2 = axis x t1, and the
+  !! ranges lat = [min, max of (X - c) . t1, min, max of (X - c) . t2] over
+  !! the surface. Same samples and margin as patch_bounds on the whole
+  !! facet, so the box encloses the surface as the slab does.
+  !! @param c Facet-local reference point (bounding-sphere centre).
+  !! @param axis Unit normal-cone axis.
+  subroutine facet_lateral(this, f, c, axis, t1, lat)
+    type(lpt_wall_geometry_t), intent(in) :: this
+    integer, intent(in) :: f
+    real(kind=rp), intent(in) :: c(3), axis(3)
+    real(kind=rp), intent(out) :: t1(3), lat(4)
+    real(kind=rp), allocatable :: xp(:,:,:)
+    real(kind=rp) :: xs_(3), xt_(3), xss_(3), xst_(3), xtt_(3), t2(3)
+    real(kind=rp) :: hs, gs, gt, gss, gtt, margin, r, h1, h2, ms(3), e(3)
+    integer :: m, a, b
+
+    m = max(3, 2 * this%lx - 1)
+    allocate(xp(3, m, m))
+    hs = 2.0_rp / (m - 1)
+    gs = 0.0_rp
+    gt = 0.0_rp
+    gss = 0.0_rp
+    gtt = 0.0_rp
+    ms = 0.0_rp
+    do b = 1, m
+       do a = 1, m
+          call eval_local(this, f, [-1.0_rp + (a - 1) * hs, &
+               -1.0_rp + (b - 1) * hs], xp(:, a, b), xs_, xt_, xss_, xst_, &
+               xtt_)
+          gs = max(gs, norm2(xs_))
+          gt = max(gt, norm2(xt_))
+          gss = max(gss, norm2(xss_))
+          gtt = max(gtt, norm2(xtt_))
+          ms = ms + xs_
+       end do
+    end do
+
+    t1 = ms - dot_product(ms, axis) * axis
+    if (.not. (norm2(t1) .gt. 1.0e-3_rp * norm2(ms))) then
+       ! No usable tangent: any unit vector normal to axis.
+       e = 0.0_rp
+       e(minloc(abs(axis), 1)) = 1.0_rp
+       t1 = cross(axis, e)
+    end if
+    t1 = t1 / norm2(t1)
+    t2 = cross(axis, t1)
+
+    r = 0.0_rp
+    lat = [huge(1.0_rp), -huge(1.0_rp), huge(1.0_rp), -huge(1.0_rp)]
+    do b = 1, m
+       do a = 1, m
+          r = max(r, norm2(xp(:, a, b) - c))
+          h1 = dot_product(xp(:, a, b) - c, t1)
+          h2 = dot_product(xp(:, a, b) - c, t2)
+          lat = [min(lat(1), h1), max(lat(2), h1), min(lat(3), h2), &
+               max(lat(4), h2)]
+       end do
+    end do
+    margin = min(0.5_rp * hs * (gs + gt), 0.25_rp * hs * hs * (gss + gtt))
+    margin = max(margin, 64.0_rp * NEKO_EPS * max(r, maxval(abs(c))))
+    lat = lat + 1.01_rp * margin * [-1.0_rp, 1.0_rp, -1.0_rp, 1.0_rp]
+
+  end subroutine facet_lateral
+
+  !> Whether the path xc -> xc + dx of a particle of radius a misses the
+  !! oriented bounding box {u1 axis + u2 t1 + u3 t2 : lo <= u <= hi} grown
+  !! by a + tol on every side (xc relative to the box reference point;
+  !! t2 = axis x t1). The grown box encloses every point within a of the
+  !! box, so a miss excludes any contact with the enclosed surface, edges
+  !! and corners included. Liang-Barsky clipping of the path parameter.
+  pure logical function obb_path_miss(xc, dx, axis, t1, lo, hi, a, tol) &
+       result(miss)
+    real(kind=rp), intent(in) :: xc(3), dx(3), axis(3), t1(3), lo(3), hi(3)
+    real(kind=rp), intent(in) :: a, tol
+    real(kind=rp) :: t2(3), u0(3), du(3), l, h, ta, tb, s0, s1
+    integer :: d
+
+    t2 = cross(axis, t1)
+    u0 = [dot_product(xc, axis), dot_product(xc, t1), dot_product(xc, t2)]
+    du = [dot_product(dx, axis), dot_product(dx, t1), dot_product(dx, t2)]
+    s0 = 0.0_rp
+    s1 = 1.0_rp
+    miss = .true.
+    do d = 1, 3
+       l = lo(d) - a - tol
+       h = hi(d) + a + tol
+       if (du(d) .eq. 0.0_rp) then
+          if (u0(d) .lt. l .or. u0(d) .gt. h) return
+       else
+          ta = (l - u0(d)) / du(d)
+          tb = (h - u0(d)) / du(d)
+          s0 = max(s0, min(ta, tb))
+          s1 = min(s1, max(ta, tb))
+          if (s0 .gt. s1) return
+       end if
+    end do
+    miss = .false.
+
+  end function obb_path_miss
 
   !> Bounding sphere and normal cone of the patch box = [s0,s1] x [t0,t1]
   !! of facet f. The surface is sampled on (2 lx - 1)^2 points of the box;
@@ -1092,8 +1226,10 @@ contains
   !! intersection only if it is earlier by more than this (default 0). At
   !! smooth facet junctions both coincide, and the surface normal is the
   !! better conditioned one.
+  !! @param stage Diagnostics: 0 if the path misses the oriented bounding
+  !! box of the facet (grown by a), 1 if it meets it.
   subroutine lpt_wall_facet_intersect(this, f, x0g, dx, a, st_guess, &
-       have_guess, alpha, found, nc, is_rim, alpha_tie)
+       have_guess, alpha, found, nc, is_rim, alpha_tie, stage)
     class(lpt_wall_geometry_t), intent(inout) :: this
     integer, intent(in) :: f
     real(kind=rp), intent(in) :: x0g(3), dx(3), a, st_guess(2)
@@ -1103,6 +1239,7 @@ contains
     real(kind=rp), intent(out) :: nc(3)
     logical, intent(out), optional :: is_rim
     real(kind=rp), intent(in), optional :: alpha_tie
+    integer, intent(out), optional :: stage
     real(kind=rp) :: al_r, nc_r(3), tie, x0(3), cl(3)
     logical :: fd_r
     real(kind=rp) :: boxes(4, PATCH_STACK), box(4), c(3), r, axis(3), theta
@@ -1117,6 +1254,7 @@ contains
     found = .false.
     nc = 0.0_rp
     if (present(is_rim)) is_rim = .false.
+    if (present(stage)) stage = 0
     if (norm2(dx) .le. 0.0_rp) return
     ! Facet-local coordinates.
     x0 = x0g - this%origin(:, f)
@@ -1125,12 +1263,12 @@ contains
     tol_st = 1.0e3_rp * NEKO_EPS
     tol_al = 64.0_rp * NEKO_EPS * this%scale(f) / norm2(dx)
 
-    call segment_sphere_interval(x0, dx, cl, this%radius(f) + a, hit, &
-         a_in, a_out)
-    if (.not. hit .or. a_in .gt. alpha) return
-    hmax = max(dot_product(x0 - cl, this%cone_axis(:, f)), &
-         dot_product(x0 + dx - cl, this%cone_axis(:, f)))
-    if (hmax .lt. this%slab(1, f) - a) return
+    ! The path against the oriented bounding box of the facet.
+    if (obb_path_miss(x0 - cl, dx, this%cone_axis(:, f), this%obb_t1(:, f), &
+         [this%slab(1, f), this%obb_lat(1, f), this%obb_lat(3, f)], &
+         [this%slab(2, f), this%obb_lat(2, f), this%obb_lat(4, f)], a, &
+         0.0_rp)) return
+    if (present(stage)) stage = 1
 
     ! Edge and corner contacts of a finite sphere; they lie within a of
     ! the facet and so pass the same filters.
@@ -1657,7 +1795,7 @@ contains
     real(kind=rp), intent(in), optional :: rst_old(3)
     real(kind=rp) :: q0(3), q1(3), dx(3), r(3), nc(3), nbest(3), alpha
     real(kind=rp) :: rn, st_guess(2), tol_off, al_c, a_tie
-    integer :: k, f, fbest, bounce
+    integer :: k, f, fbest, bounce, stage, stage_p
     logical :: found, have_guess, rim, rim_best
 
     n_hits = 0
@@ -1669,6 +1807,9 @@ contains
        this%stats%n_reach_exceeded = this%stats%n_reach_exceeded + 1_i8
     end if
 
+    ! Furthest filter stage passed by a candidate facet on the first
+    ! bounce (diagnostics, see lpt_wall_stats_t; -1: no motion).
+    stage_p = -1
     q0 = p0
     q1 = p1
     do bounce = 1, LPT_WALL_MAX_BOUNCES + 1
@@ -1693,7 +1834,8 @@ contains
           al_c = alpha
           if (rim_best) al_c = alpha + a_tie
           call this%intersect(f, q0, dx, a, st_guess, have_guess, al_c, &
-               found, nc, rim, a_tie)
+               found, nc, rim, a_tie, stage)
+          if (bounce .eq. 1) stage_p = max(stage_p, stage)
           if (found) then
              if (rim .and. .not. rim_best) then
                 found = al_c .lt. alpha - a_tie
@@ -1730,14 +1872,23 @@ contains
 
     p1 = q1
 
+    select case (stage_p)
+    case (0)
+       this%stats%last_obb_rej = this%stats%last_obb_rej + 1
+    case (1)
+       this%stats%last_kept = this%stats%last_kept + 1
+    end select
+    if (n_hits .gt. 0) this%stats%last_bounced = this%stats%last_bounced + 1
+
   end subroutine lpt_wall_collide
 
   !> Pack the per-facet data for the device kernels (layout in
   !! lpt_wall_intersect.h): origin(3), orientation, facet-local bounding
   !! sphere centre(3) and radius, cone axis(3) and half-angle, slab(2),
   !! scale, planar flag, edge chord lengths(4), edge sphere centres(3x4),
-  !! radii(4) and polyline deviations(4), corner points(3x4) and corner
-  !! normals(3x4).
+  !! radii(4) and polyline deviations(4), corner points(3x4), corner
+  !! normals(3x4), oriented bounding box tangent axis(3) and lateral
+  !! ranges(4), and one unused entry.
   subroutine lpt_wall_pack(this)
     class(lpt_wall_geometry_t), intent(inout) :: this
     integer :: f, nf
@@ -1767,6 +1918,8 @@ contains
        this%dev_fr(37:40, f) = this%edge_bulge(:, f)
        this%dev_fr(41:52, f) = reshape(this%corner_x(:, :, f), [12])
        this%dev_fr(53:64, f) = reshape(this%corner_n(:, :, f), [12])
+       this%dev_fr(65:67, f) = this%obb_t1(:, f)
+       this%dev_fr(68:71, f) = this%obb_lat(:, f)
        this%dev_fi(1, f) = this%fel(f)
        this%dev_fi(2, f) = this%ffacet(f)
     end do
@@ -1865,6 +2018,8 @@ contains
     call device_memcpy(this%dev_stats, this%stats_d, LPT_WALL_NSTATS, &
          DEVICE_TO_HOST, sync = .true.)
     this%stats%last_kept = this%dev_stats(3)
+    this%stats%last_obb_rej = this%dev_stats(4)
+    this%stats%last_bounced = this%dev_stats(5)
     if (all(this%dev_stats .eq. 0)) return
     this%stats%n_unresolved = this%stats%n_unresolved + &
          int(this%dev_stats(1), i8)
@@ -1952,18 +2107,22 @@ contains
   end subroutine build_patch_cache
 
   !> Per-element candidate facet lists in CSR form. A facet is a candidate
-  !! of element e if its bounding sphere comes within two element radii of
-  !! the element centre: the particle starts within one radius and may move,
-  !! together with its own radius, by at most one more. Facets are binned on
-  !! a uniform grid to avoid testing all element-facet pairs.
+  !! of element e if its oriented bounding box comes within two element
+  !! radii of the element centre: the particle starts within one radius and
+  !! may move, together with its own radius, by at most one more, and the
+  !! box encloses the facet surface. The facets are found with an
+  !! obb_tree_t over the boxes of all facets (global coordinates); each
+  !! list is in ascending facet order.
   subroutine build_candidates(this, nelv)
     type(lpt_wall_geometry_t), intent(inout) :: this
     integer, intent(in) :: nelv
-    real(kind=rp) :: lo(3), hi(3), cell, reach
-    integer :: dims(3), ncell, f, e, i, j, k, ijk, pass, nnz, cnt
-    integer :: ilo(3), ihi(3)
-    integer, allocatable :: cell_ptr(:), cell_list(:), fill(:), mark(:)
-    real(kind=rp) :: rmax
+    type(obb_t), allocatable :: boxes(:)
+    type(obb_tree_t) :: tree
+    type(stack_i4_t) :: hits, all_hits
+    integer, contiguous, pointer :: hp(:)
+    integer, allocatable :: tmp(:)
+    real(kind=dp) :: ax(3, 3)
+    integer :: f, e, nh, nnz
 
     allocate(this%el_ptr(nelv + 1))
     if (this%n_facets .eq. 0) then
@@ -1972,113 +2131,69 @@ contains
        return
     end if
 
-    lo = huge(1.0_rp)
-    hi = -huge(1.0_rp)
-    rmax = 0.0_rp
+    allocate(boxes(this%n_facets))
     do f = 1, this%n_facets
-       lo = min(lo, this%center(:, f) - this%radius(f))
-       hi = max(hi, this%center(:, f) + this%radius(f))
-       rmax = max(rmax, this%radius(f))
+       ax(:, 1) = real(this%cone_axis(:, f), dp)
+       ax(:, 2) = real(this%obb_t1(:, f), dp)
+       ax(:, 3) = real(cross(this%cone_axis(:, f), this%obb_t1(:, f)), dp)
+       call boxes(f)%init_range(real(this%center(:, f), dp), ax, &
+            real([this%slab(1, f), this%obb_lat(1, f), &
+            this%obb_lat(3, f)], dp), &
+            real([this%slab(2, f), this%obb_lat(2, f), &
+            this%obb_lat(4, f)], dp))
+       ! Round-off of the box in working precision.
+       call boxes(f)%add_padding(64.0_dp * real(NEKO_EPS, dp) * &
+            real(this%scale(f) + maxval(abs(this%center(:, f))), dp))
     end do
-    cell = max(2.0_rp * rmax, tiny(1.0_rp))
-    do
-       dims = max(1, ceiling((hi - lo) / cell))
-       if (real(dims(1), rp) * dims(2) * dims(3) .le. &
-            8.0_rp * this%n_facets + 64.0_rp) exit
-       cell = 2.0_rp * cell
-    end do
-    ncell = dims(1) * dims(2) * dims(3)
+    call tree%build(boxes)
 
-    ! Bin facets into all cells overlapped by their bounding box.
-    allocate(cell_ptr(ncell + 1), fill(ncell))
-    cell_ptr = 0
-    do pass = 1, 2
-       fill = 0
-       do f = 1, this%n_facets
-          call cell_range(this%center(:, f), this%radius(f), lo, cell, dims, &
-               ilo, ihi)
-          do k = ilo(3), ihi(3)
-             do j = ilo(2), ihi(2)
-                do i = ilo(1), ihi(1)
-                   ijk = i + dims(1) * ((j - 1) + dims(2) * (k - 1))
-                   fill(ijk) = fill(ijk) + 1
-                   if (pass .eq. 2) then
-                      cell_list(cell_ptr(ijk) + fill(ijk) - 1) = f
-                   end if
-                end do
-             end do
-          end do
-       end do
-       if (pass .eq. 1) then
-          cell_ptr(1) = 1
-          do ijk = 1, ncell
-             cell_ptr(ijk + 1) = cell_ptr(ijk) + fill(ijk)
-          end do
-          allocate(cell_list(cell_ptr(ncell + 1) - 1))
-       end if
-    end do
-
-    ! Element queries, counted first and stored second.
-    allocate(mark(this%n_facets))
-    mark = 0
+    call hits%init()
+    call all_hits%init()
     nnz = 0
-    do pass = 1, 2
-       nnz = 0
-       do e = 1, nelv
-          if (pass .eq. 2) this%el_ptr(e) = nnz + 1
-          reach = 2.0_rp * this%el_radius(e)
-          call cell_range(this%el_center(:, e), reach, lo, cell, dims, &
-               ilo, ihi)
-          cnt = 0
-          do k = ilo(3), ihi(3)
-             do j = ilo(2), ihi(2)
-                do i = ilo(1), ihi(1)
-                   ijk = i + dims(1) * ((j - 1) + dims(2) * (k - 1))
-                   do f = cell_ptr(ijk), cell_ptr(ijk + 1) - 1
-                      if (mark(cell_list(f)) .eq. e) cycle
-                      mark(cell_list(f)) = e
-                      if (norm2(this%center(:, cell_list(f)) - &
-                           this%el_center(:, e)) .gt. &
-                           this%radius(cell_list(f)) + reach) cycle
-                      nnz = nnz + 1
-                      if (pass .eq. 2) this%el_facets(nnz) = cell_list(f)
-                   end do
-                end do
-             end do
-          end do
-       end do
-       if (pass .eq. 1) then
-          allocate(this%el_facets(nnz))
-          mark = 0
-       end if
+    do e = 1, nelv
+       this%el_ptr(e) = nnz + 1
+       call hits%clear()
+       call tree%query_sphere(real(this%el_center(:, e), dp), &
+            2.0_dp * real(this%el_radius(e), dp), hits)
+       nh = hits%size()
+       if (nh .eq. 0) cycle
+       hp => hits%array()
+       allocate(tmp(nh))
+       tmp = hp(1:nh)
+       call sort_int(tmp)
+       call all_hits%push_array(tmp)
+       deallocate(tmp)
+       nnz = nnz + nh
     end do
     this%el_ptr(nelv + 1) = nnz + 1
+    allocate(this%el_facets(nnz))
+    if (nnz .gt. 0) then
+       hp => all_hits%array()
+       this%el_facets = hp(1:nnz)
+    end if
+    call hits%free()
+    call all_hits%free()
+    call tree%free()
 
   end subroutine build_candidates
 
-  !> Range of grid cells overlapped by the bounding box of a sphere,
-  !! empty (ilo > ihi) if the box misses the grid.
-  pure subroutine cell_range(c, r, lo, cell, dims, ilo, ihi)
-    real(kind=rp), intent(in) :: c(3), r, lo(3), cell
-    integer, intent(in) :: dims(3)
-    integer, intent(out) :: ilo(3), ihi(3)
-    real(kind=rp) :: a(3), b(3)
+  !> Insertion sort, ascending (short candidate lists).
+  pure subroutine sort_int(v)
+    integer, intent(inout) :: v(:)
+    integer :: i, j, t
 
-    a = (c - r - lo) / cell
-    b = (c + r - lo) / cell
-    where (b .lt. 0.0_rp .or. a .gt. real(dims, rp))
-       ilo = 1
-       ihi = 0
-    elsewhere
-       ilo = max(1, min(dims, int(a) + 1))
-       ihi = max(1, min(dims, int(b) + 1))
-    end where
-    if (any(ihi .lt. ilo)) then
-       ilo = 1
-       ihi = 0
-    end if
+    do i = 2, size(v)
+       t = v(i)
+       j = i - 1
+       do while (j .ge. 1)
+          if (v(j) .le. t) exit
+          v(j + 1) = v(j)
+          j = j - 1
+       end do
+       v(j + 1) = t
+    end do
 
-  end subroutine cell_range
+  end subroutine sort_int
 
   !> Evaluate facet f in facet-local coordinates.
   subroutine eval_local(this, f, st, x, xs, xt, xss, xst, xtt)

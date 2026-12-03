@@ -81,7 +81,9 @@
 #define LPT_FR_EB 36
 #define LPT_FR_CX 40      /* 3 x 4, facet-local */
 #define LPT_FR_CN 52      /* 3 x 4 */
-#define LPT_NFR 64
+#define LPT_FR_T1 64      /* oriented bounding box: first tangent axis */
+#define LPT_FR_LAT 67     /* lateral ranges along t1 and axis x t1 (4) */
+#define LPT_NFR 72
 /* Cached subpatch bound record, see lpt_wall_geometry_t%pcache:
    centre (3, facet-local), radius, cone axis (3), cone half-angle, slab (2) */
 #define LPT_NPC 10
@@ -90,9 +92,13 @@
 #define LPT_ST_UNRESOLVED 0
 #define LPT_ST_REACH 1
 #define LPT_NSTATS 2
-/* Device counter after the diagnostic ones (CUDA, HIP): particles kept by
-   the broad phase, also the fill level of the compacted index list */
+/* Device counters after the diagnostic ones (CUDA, HIP): particles kept by
+   the broad phase (also the fill level of the compacted index list),
+   particles rejected by the facet oriented bounding box test, and
+   particles with at least one wall hit (narrow phase) */
 #define LPT_ST_NCAND 2
+#define LPT_ST_OBB_REJ 3
+#define LPT_ST_BOUNCED 4
 
 template<typename T> LPT_DEV T lpt_eps();
 template<> LPT_DEV float lpt_eps<float>() { return 1.1920929e-7f; }
@@ -684,6 +690,44 @@ LPT_DEV bool lpt_accept(T s, T t, T al, lpt_v3<T> n, lpt_v3<T> dx,
   return ok;
 }
 
+/*
+ * Whether the path xc -> xc + dx (xc relative to the facet-local bounding
+ * sphere centre) of a particle of radius a misses the oriented bounding box
+ * of the facet record rec, grown by a + tol on every side: the box spans
+ * the slab along the cone axis and the lateral ranges along t1 and
+ * axis x t1 (obb_path_miss in lpt_wall_geometry.f90). Liang-Barsky
+ * clipping of the path parameter.
+ */
+template<typename T>
+LPT_DEV bool lpt_obb_miss(const T *rec, lpt_v3<T> xc, lpt_v3<T> dx, T a,
+                          T tol) {
+  const lpt_v3<T> ax = mk3(rec[LPT_FR_AXIS], rec[LPT_FR_AXIS + 1],
+                           rec[LPT_FR_AXIS + 2]);
+  const lpt_v3<T> t1 = mk3(rec[LPT_FR_T1], rec[LPT_FR_T1 + 1],
+                           rec[LPT_FR_T1 + 2]);
+  const lpt_v3<T> t2 = cross3(ax, t1);
+  const T u0[3] = {dot3(xc, ax), dot3(xc, t1), dot3(xc, t2)};
+  const T du[3] = {dot3(dx, ax), dot3(dx, t1), dot3(dx, t2)};
+  const T lo[3] = {rec[LPT_FR_SLAB], rec[LPT_FR_LAT], rec[LPT_FR_LAT + 2]};
+  const T hi[3] = {rec[LPT_FR_SLAB + 1], rec[LPT_FR_LAT + 1],
+                   rec[LPT_FR_LAT + 3]};
+  T s0 = 0, s1 = 1;
+  for (int d = 0; d < 3; d++) {
+    const T l = lo[d] - a - tol;
+    const T h = hi[d] + a + tol;
+    if (du[d] == (T) 0) {
+      if (u0[d] < l || u0[d] > h) return true;
+    } else {
+      const T ta = (l - u0[d]) / du[d];
+      const T tb = (h - u0[d]) / du[d];
+      s0 = lpt_max(s0, lpt_min(ta, tb));
+      s1 = lpt_min(s1, lpt_max(ta, tb));
+      if (s0 > s1) return true;
+    }
+  }
+  return false;
+}
+
 /* lpt_wall_facet_intersect, x0g in global coordinates */
 template<typename T>
 LPT_DEV void lpt_facet_intersect(const lpt_wall_geom<T> &g, int f,
@@ -706,12 +750,9 @@ LPT_DEV void lpt_facet_intersect(const lpt_wall_geom<T> &g, int f,
   const lpt_v3<T> cl = fr3(g, f, LPT_FR_CENTER);
   const lpt_v3<T> ax0 = fr3(g, f, LPT_FR_AXIS);
 
+  if (lpt_obb_miss(rec, x0 - cl, dx, a, (T) 0)) return;
+  T hmax;
   T a_in, a_out;
-  if (!lpt_seg_sphere(x0, dx, cl, rec[LPT_FR_RADIUS] + a, a_in, a_out) ||
-      a_in > alpha)
-    return;
-  T hmax = lpt_max(dot3(x0 - cl, ax0), dot3(x0 + dx - cl, ax0));
-  if (hmax < rec[LPT_FR_SLAB] - a) return;
 
   T al_r = alpha;
   bool fd_r = false;
@@ -921,9 +962,10 @@ LPT_DEV void lpt_reflect(T &vx, T &vy, T &vz, lpt_v3<T> n, T e_n) {
   vz -= vn * n.z;
 }
 
-/* Body of the per-particle kernel, shared by CUDA, HIP and host tests */
+/* Body of the per-particle kernel, shared by CUDA, HIP and host tests;
+   returns the number of wall hits */
 template<typename T>
-LPT_DEV void lpt_wall_collide_particle(
+LPT_DEV int lpt_wall_collide_particle(
     const lpt_wall_geom<T> &g, int p, const int *el_list, const T *rst,
     const T *x_old, const T *y_old, const T *z_old, T *x, T *y, T *z,
     const T *d, T *u, T *v, T *w, T *u_lag, T *v_lag, T *w_lag,
@@ -931,7 +973,7 @@ LPT_DEV void lpt_wall_collide_particle(
     T *acc_zlag, T *acc_xlaglag, T *acc_ylaglag, T *acc_zlaglag,
     T *u_old, T *v_old, T *w_old, T *acc_x, T *acc_y, T *acc_z,
     int lag_len, T e_n, lpt_wall_cnt &cnt, bool count_reach = true) {
-  if (el_list[p] < 0) return;
+  if (el_list[p] < 0) return 0;
   lpt_v3<T> p1 = mk3(x[p], y[p], z[p]);
   lpt_v3<T> normals[LPT_WALL_MAX_BOUNCES];
   const int n_hits = lpt_collide(g, el_list[p] + 1,
@@ -956,35 +998,37 @@ LPT_DEV void lpt_wall_collide_particle(
       lpt_reflect(acc_xlaglag[p], acc_ylaglag[p], acc_zlaglag[p], nn, e_n);
     }
   }
+  return n_hits;
 }
 
 /*
  * Broad phase of lpt_wall_collide_particle (CUDA, HIP). Returns false only
  * when lpt_collide would leave the particle untouched: no owner element,
  * no candidate facet, no motion, or a first-bounce path that misses the
- * bounding sphere (radius + a) or stays below the slab (minus a) of every
- * candidate facet. These are the first tests of lpt_facet_intersect and
- * reject a facet before any other work (rim tests included); without a
- * first hit there is no further bounce, so nothing else is skipped.
+ * oriented bounding box (grown by a) of every candidate facet. This is the
+ * first test of lpt_facet_intersect and rejects a facet before any other
+ * work (rim tests included); without a first hit there is no further
+ * bounce, so nothing else is skipped.
  *
  * The tests are widened beyond their round-off, so a particle that the
  * full search could hit is never rejected, whatever the rounding of
- * either kernel; the narrow phase repeats the exact tests. With
- * f(al) = |x0 + al dx - c|^2 - (r + a)^2 = qa al^2 + 2 qb al + qc, the
- * segment meets the sphere iff min f over [0, 1] <= 0, evaluated without
- * square roots or divisions; f is computed to ~eps L^2 (L bounds
- * |x0 - c|, |dx| and r + a), so it is lowered by 256 eps L^2. hmax is
- * computed to ~eps L, so the slab threshold is lowered by 64 eps L.
+ * either kernel; the narrow phase repeats the exact test. The box
+ * coordinates are computed to ~eps L (L bounds |x0 - c|, |dx|, the box
+ * extents and a), so the box is grown by a further 64 eps L.
  *
  * Also flags the reach diagnostic exactly as lpt_collide does, which the
  * narrow phase then skips (count_reach = false). Of g, only fr, el_ptr,
  * el_facets, el_radius and nelv are read.
+ *
+ * stage (diagnostics): -1 no owner element, candidate facet or motion;
+ * 0 rejected by the box test of every candidate facet; 1 kept.
  */
 template<typename T>
 LPT_DEV bool lpt_broad_phase(const lpt_wall_geom<T> &g, int el0,
                              lpt_v3<T> p0, lpt_v3<T> p1, T a,
-                             bool &reach) {
+                             bool &reach, int &stage) {
   reach = false;
+  stage = -1;
   const int el = el0 + 1;
   if (el0 < 0 || el > g.nelv) return false;
   const int k0 = g.el_ptr[el - 1];
@@ -994,9 +1038,9 @@ LPT_DEV bool lpt_broad_phase(const lpt_wall_geom<T> &g, int el0,
   const T dxl = nrm3(dx);
   if (dxl + a > g.el_radius[el - 1]) reach = true;
   if (!(dxl > (T) 0)) return false;
+  stage = 0;
 
   const T eps = lpt_eps<T>();
-  const T qa = dot3(dx, dx);
   const T dl1 = fabs(dx.x) + fabs(dx.y) + fabs(dx.z);
   for (int k = k0; k < k1; k++) {
     const T *rec = fr_of(g, g.el_facets[k - 1]);
@@ -1006,18 +1050,12 @@ LPT_DEV bool lpt_broad_phase(const lpt_wall_geom<T> &g, int el0,
                 rec[LPT_FR_ORIGIN + 2])) -
       mk3(rec[LPT_FR_CENTER], rec[LPT_FR_CENTER + 1],
           rec[LPT_FR_CENTER + 2]);
-    const T ra = rec[LPT_FR_RADIUS] + a;
-    const T L = fabs(xc.x) + fabs(xc.y) + fabs(xc.z) + dl1 + fabs(ra);
-    const T qb = dot3(dx, xc);
-    const T qc = dot3(xc, xc) - ra * ra - (T) 256 * eps * L * L;
-    /* min of f on [0, 1]: at an end, or at the vertex when inside */
-    const bool sphere = qc <= (T) 0 || qa + (T) 2 * qb + qc <= (T) 0 ||
-      (qb < (T) 0 && qa + qb > (T) 0 && qb * qb - qa * qc >= (T) 0);
-    if (!sphere) continue;
-    const lpt_v3<T> ax = mk3(rec[LPT_FR_AXIS], rec[LPT_FR_AXIS + 1],
-                             rec[LPT_FR_AXIS + 2]);
-    const T hmax = lpt_max(dot3(xc, ax), dot3(xc + dx, ax));
-    if (hmax < rec[LPT_FR_SLAB] - a - (T) 64 * eps * L) continue;
+    /* The box lies within the bounding sphere grown by the margins, so
+       its extents are bounded by twice the radius */
+    const T L = fabs(xc.x) + fabs(xc.y) + fabs(xc.z) + dl1 +
+      (T) 2 * rec[LPT_FR_RADIUS] + fabs(a);
+    if (lpt_obb_miss(rec, xc, dx, a, (T) 64 * eps * L)) continue;
+    stage = 1;
     return true;
   }
   return false;
