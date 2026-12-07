@@ -34,13 +34,21 @@
 submodule (lpt) lpt_wall_collision
   use neko_config, only : NEKO_BCKND_DEVICE
   use lpt_wall_collision_cpu, only : lpt_handle_elastic_wall_collisions_cpu
-  use lpt_wall_collision_device, only : lpt_wall_collide_device
+  use lpt_wall_collision_device, only : lpt_wall_collide_device, &
+       lpt_wall_prof_device, lpt_wall_prof_times_device
   use lpt_wall_geometry, only : LPT_WALL_RESTITUTION
   use device, only : HOST_TO_DEVICE, device_map, device_memcpy, &
-       device_deassociate, device_free
+       device_deassociate, device_free, device_sync
   use, intrinsic :: iso_c_binding, only : c_ptr, C_NULL_PTR, c_associated
   use utils, only : neko_warning
+  use logger, only : neko_log, LOG_SIZE
   implicit none
+
+  !> Wall-collision profiler (NEKO_LPT_WALL_PROF=<n>): log every n-th call,
+  !! 0 when off, -1 before the environment is read.
+  integer, save :: wall_prof_every = -1
+  !> Calls since the profiler was enabled.
+  integer, save :: wall_prof_calls = 0
 
 contains
 
@@ -97,6 +105,7 @@ contains
     type(c_ptr) :: loc_el_d, loc_rst_d
     integer :: i
     integer :: n
+    real(kind=dp) :: t0
 
     associate(global_interp => this%global_interp, &
          x => this%particles%x, y => this%particles%y, &
@@ -118,6 +127,15 @@ contains
 
       n = x%size()
       if (n .eq. 0) return
+
+      ! Profiler: the host time spans the whole collision handling, from
+      ! an idle device to the blocking read of the counters
+      call lpt_wall_prof_init()
+      t0 = 0.0_dp
+      if (wall_prof_every .gt. 0) then
+         if (NEKO_BCKND_DEVICE .eq. 1) call device_sync()
+         t0 = MPI_Wtime()
+      end if
 
       el_list_d = C_NULL_PTR
 
@@ -141,7 +159,7 @@ contains
                  acc_xlag, acc_ylag, acc_zlag, acc_xlaglag, acc_ylaglag, &
                  acc_zlaglag, u_old, v_old, w_old, acc_x, acc_y, acc_z, &
                  LPT_WALL_RESTITUTION, lag_len, n)
-            call lpt_report_wall_diagnostics(this%wall_geom)
+            call lpt_report_wall_diagnostics(this%wall_geom, t0)
             return
          end if
       end if
@@ -174,7 +192,7 @@ contains
               acc_ylag, acc_zlag, acc_xlaglag, acc_ylaglag, acc_zlaglag, &
               u_old, v_old, w_old, acc_x, acc_y, acc_z, &
               LPT_WALL_RESTITUTION, lag_len, n)
-         call lpt_report_wall_diagnostics(this%wall_geom)
+         call lpt_report_wall_diagnostics(this%wall_geom, t0)
 
          call rst_old%free()
       else
@@ -184,7 +202,7 @@ contains
               w_laglag, acc_xlag, acc_ylag, acc_zlag, acc_xlaglag, &
               acc_ylaglag, acc_zlaglag, u_old, v_old, w_old, acc_x, acc_y, &
               acc_z, lag_len, n)
-         call lpt_report_wall_diagnostics(this%wall_geom)
+         call lpt_report_wall_diagnostics(this%wall_geom, t0)
       end if
 
       if (c_associated(el_list_d)) then
@@ -197,11 +215,72 @@ contains
     end associate
   end subroutine lpt_handle_elastic_wall_collisions
 
+  !> Read NEKO_LPT_WALL_PROF once and enable the device kernel timers.
+  subroutine lpt_wall_prof_init()
+    character(len=16) :: env
+    integer :: env_len, ios
+
+    if (wall_prof_every .ge. 0) return
+    wall_prof_every = 0
+    call get_environment_variable("NEKO_LPT_WALL_PROF", env, env_len)
+    if (env_len .gt. 0) then
+       read(env, *, iostat = ios) wall_prof_every
+       if (ios .ne. 0) wall_prof_every = 1
+       wall_prof_every = max(wall_prof_every, 0)
+    end if
+    if (wall_prof_every .gt. 0 .and. NEKO_BCKND_DEVICE .eq. 1) then
+       call lpt_wall_prof_device(.true.)
+    end if
+  end subroutine lpt_wall_prof_init
+
   !> Warn once per rank about each kind of degraded collision handling.
-  subroutine lpt_report_wall_diagnostics(wall_geom)
+  !! With NEKO_LPT_WALL_PROF=<n> (n > 0), every n-th call also logs the
+  !! wall-collision time of this call on rank 0: the host time since t0
+  !! (whole collision handling, device synchronised) and, on CUDA, the
+  !! broad- and narrow-phase kernel times, the broad-phase counts
+  !! (particles meeting a facet box, those of them rejected by the subpatch
+  !! bounds, and the particles passed to the narrow phase) and the
+  !! collisions (particles that hit a wall, number of wall contacts).
+  !! @param t0 MPI_Wtime at the start of the collision handling.
+  subroutine lpt_report_wall_diagnostics(wall_geom, t0)
     type(lpt_wall_geometry_t), intent(in) :: wall_geom
+    real(kind=dp), intent(in) :: t0
     logical, save :: warned_unresolved = .false.
     logical, save :: warned_reach = .false.
+    character(len=LOG_SIZE) :: log_buf
+    real(kind=dp) :: t_host
+    real(kind=rp) :: t_broad, t_narrow
+
+    if (wall_prof_every .gt. 0) then
+       t_host = 1.0e3_dp * (MPI_Wtime() - t0)
+       wall_prof_calls = wall_prof_calls + 1
+       t_broad = -1.0_rp
+       t_narrow = -1.0_rp
+       if (NEKO_BCKND_DEVICE .eq. 1) then
+          call lpt_wall_prof_times_device(t_broad, t_narrow)
+       end if
+       if (mod(wall_prof_calls, wall_prof_every) .eq. 0) then
+          if (t_broad .ge. 0.0_rp) then
+             write(log_buf, '(A,F9.3,A,F9.3,A,F9.3)') &
+                  "LPT wall time [ms]: total", t_host, ", broad", &
+                  t_broad, ", narrow", t_narrow
+          else
+             write(log_buf, '(A,F9.3)') "LPT wall time [ms]: total", t_host
+          end if
+          call neko_log%message(log_buf)
+          if (t_broad .ge. 0.0_rp) then
+             write(log_buf, '(A,I0,A,I0,A,I0)') "LPT wall broad: box ", &
+                  wall_geom%stats%last_obb, ", subpatch rejected ", &
+                  wall_geom%stats%last_subpatch, ", kept ", &
+                  wall_geom%stats%last_kept
+             call neko_log%message(log_buf)
+             write(log_buf, '(A,I0,A,I0)') "LPT wall hits: particles ", &
+                  wall_geom%stats%last_hits, ", bounces ", &
+                  wall_geom%stats%last_bounces
+             call neko_log%message(log_buf)
+          end if
+       end if
+    end if
 
     if (.not. warned_unresolved .and. &
          wall_geom%stats%n_unresolved .gt. 0) then

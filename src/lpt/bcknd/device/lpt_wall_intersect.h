@@ -95,6 +95,19 @@
 /* Device counter after the diagnostic ones (CUDA, HIP): particles kept by
    the broad phase, also the fill level of the compacted index list */
 #define LPT_ST_NCAND 2
+/* Broad-phase diagnostics (CUDA): particles whose path meets the box of at
+   least one candidate facet, and those of them rejected by the cached
+   subpatch bounds of every such facet (lpt_subpatch_reject) */
+#define LPT_ST_OBB 3
+#define LPT_ST_SUBREJ 4
+/* Narrow-phase results (CUDA): particles that hit a wall at least once,
+   and the total number of wall contacts (bounces) */
+#define LPT_ST_HITS 5
+#define LPT_ST_BOUNCES 6
+/* Deepest cached subpatch level visited by the broad phase */
+#ifndef LPT_BROAD_PC_DEPTH
+#define LPT_BROAD_PC_DEPTH 2
+#endif
 
 template<typename T> LPT_DEV T lpt_eps();
 template<> LPT_DEV float lpt_eps<float>() { return 1.1920929e-7f; }
@@ -992,9 +1005,10 @@ LPT_DEV void lpt_reflect(T &vx, T &vy, T &vz, lpt_v3<T> n, T e_n) {
   vz -= vn * n.z;
 }
 
-/* Body of the per-particle kernel, shared by CUDA, HIP and host tests */
+/* Body of the per-particle kernel, shared by CUDA, HIP and host tests;
+   returns the number of wall contacts of the particle */
 template<typename T>
-LPT_DEV void lpt_wall_collide_particle(
+LPT_DEV int lpt_wall_collide_particle(
     const lpt_wall_geom<T> &g, int p, const int *el_list, const T *rst,
     const T *x_old, const T *y_old, const T *z_old, T *x, T *y, T *z,
     const T *d, T *u, T *v, T *w, T *u_lag, T *v_lag, T *w_lag,
@@ -1002,7 +1016,7 @@ LPT_DEV void lpt_wall_collide_particle(
     T *acc_zlag, T *acc_xlaglag, T *acc_ylaglag, T *acc_zlaglag,
     T *u_old, T *v_old, T *w_old, T *acc_x, T *acc_y, T *acc_z,
     int lag_len, T e_n, lpt_wall_cnt &cnt, bool count_reach = true) {
-  if (el_list[p] < 0) return;
+  if (el_list[p] < 0) return 0;
   lpt_v3<T> p1 = mk3(x[p], y[p], z[p]);
   lpt_v3<T> normals[LPT_WALL_MAX_BOUNCES];
   const int n_hits = lpt_collide(g, el_list[p] + 1,
@@ -1027,6 +1041,7 @@ LPT_DEV void lpt_wall_collide_particle(
       lpt_reflect(acc_xlaglag[p], acc_ylaglag[p], acc_zlaglag[p], nn, e_n);
     }
   }
+  return n_hits;
 }
 
 /*
@@ -1068,13 +1083,77 @@ LPT_DEV bool lpt_obb_reject_fast(const T *rec, lpt_v3<T> xc, lpt_v3<T> dx,
 }
 
 /*
+ * Whether the cached subpatch bounds prove that the path x0 -> x0 + dx
+ * (facet-local, x0 = p0 - origin) of a particle of radius a stays farther
+ * than a from facet f. The facet is covered by its four level-1 subpatches,
+ * each by its four children, and so on; a subpatch is excluded when
+ *
+ *   - the swept particle lies entirely on the fluid side of its lower slab
+ *     bound (contact plane): max(h(x0), h(x0 + dx)) + a + tol < slab[0],
+ *     h(x) = (x - c) . axis with the outward cone axis, exact over the
+ *     segment since h is linear, or
+ *   - the segment stays farther than r + a + tol from its bounding-sphere
+ *     centre (distance to the closest point of the segment).
+ *
+ * These are the two tests that open every patch of the narrow-phase
+ * descent (lpt_facet_intersect), with the inequalities tightened by tol,
+ * so a subpatch excluded here is excluded there too. The facet is rejected
+ * only when every subpatch at the deepest visited level (LPT_BROAD_PC_DEPTH,
+ * at most the cache depth) descends from excluded ones; the first leaf
+ * that survives ends the search. Iterative depth-first traversal, no
+ * patch bounds are computed. tol covers the round-off of the projections
+ * and of the closest-point parameter, as in lpt_broad_phase.
+ */
+template<typename T>
+LPT_DEV bool lpt_subpatch_reject(const lpt_wall_geom<T> &g, int f,
+                                 lpt_v3<T> x0, lpt_v3<T> dx, T a, T dl1) {
+  const int dmax = g.pc_depth < LPT_BROAD_PC_DEPTH ? g.pc_depth
+    : LPT_BROAD_PC_DEPTH;
+  if (dmax < 1) return false;
+  const T eps = lpt_eps<T>();
+  const T dd = dot3(dx, dx);
+  /* Pending subpatches, (depth << 16) | code: at most three siblings per
+     level plus the four children of the last one */
+  int stack[3 * LPT_BROAD_PC_DEPTH + 1];
+  int top = -1;
+  for (int k = 3; k >= 0; k--) stack[++top] = (1 << 16) | k;
+  while (top >= 0) {
+    const int dep = stack[top] >> 16;
+    const int cd = stack[top] & 0xffff;
+    top--;
+    const T *pb = pc_of(g, f, dep, cd);
+    const lpt_v3<T> xc = x0 - mk3(pb[0], pb[1], pb[2]);
+    const T r = pb[3];
+    const T tol = (T) 64 * eps *
+      (fabs(xc.x) + fabs(xc.y) + fabs(xc.z) + dl1 + (T) 2 * r + fabs(a));
+    /* Contact plane */
+    const lpt_v3<T> ax = mk3(pb[4], pb[5], pb[6]);
+    const T h0 = dot3(xc, ax);
+    const T h1 = h0 + dot3(dx, ax);
+    if (lpt_max(h0, h1) + a + tol < pb[8]) continue;
+    /* Bounding sphere */
+    const T t = lpt_clamp(-dot3(xc, dx) / dd, (T) 0, (T) 1);
+    const lpt_v3<T> q = xc + t * dx;
+    const T rr = r + a + tol;
+    if (dot3(q, q) > rr * rr) continue;
+    /* Survives: a leaf keeps the facet, otherwise visit the children */
+    if (dep >= dmax) return false;
+    for (int k = 3; k >= 0; k--)
+      stack[++top] = ((dep + 1) << 16) | (4 * cd + k);
+  }
+  return true;
+}
+
+/*
  * Broad phase of lpt_wall_collide_particle (CUDA, HIP). Returns false only
  * when lpt_collide would leave the particle untouched: no owner element,
- * no candidate facet, no motion, or a first-bounce path that misses the
- * oriented bounding box (grown by a) of every candidate facet. This is the
- * first test of lpt_facet_intersect and rejects a facet before any other
- * work (rim tests included); without a first hit there is no further
- * bounce, so nothing else is skipped.
+ * no candidate facet, no motion, or a first-bounce path that, for every
+ * candidate facet, misses its oriented bounding box (grown by a) or, when
+ * the subpatch bounds are cached (g.pc, CUDA), every cached subpatch at
+ * the visited depth (lpt_subpatch_reject). The box test is the first test
+ * of lpt_facet_intersect and rejects a facet before any other work (rim
+ * tests included); without a first hit there is no further bounce, so
+ * nothing else is skipped.
  *
  * The box test is the lazy endpoint-interval form (lpt_obb_reject_fast),
  * which rejects a subset of what the exact clipping of the narrow phase
@@ -1084,15 +1163,24 @@ LPT_DEV bool lpt_obb_reject_fast(const T *rec, lpt_v3<T> xc, lpt_v3<T> dx,
  * (L bounds |x0 - c|, |dx|, the box extents and a), so the box is grown
  * by a further 64 eps L.
  *
+ * The subpatch test relies on the cached bounds enclosing their subpatch,
+ * edges and corners included (they are sampled with a margin, see
+ * patch_bounds in lpt_wall_geometry.f90): a facet whose subpatches are all
+ * farther than a from the path admits no surface, edge or corner contact.
+ * This is the assumption the narrow-phase descent already makes when it
+ * discards a patch with the same tests.
+ *
  * Also flags the reach diagnostic exactly as lpt_collide does, which the
- * narrow phase then skips (count_reach = false). Of g, only fr, el_ptr,
- * el_facets, el_radius and nelv are read.
+ * narrow phase then skips (count_reach = false), and obb, whether the path
+ * met at least one facet box (diagnostic). Of g, only fr, el_ptr,
+ * el_facets, el_radius, nelv, pc and pc_depth are read.
  */
 template<typename T>
 LPT_DEV bool lpt_broad_phase(const lpt_wall_geom<T> &g, int el0,
                              lpt_v3<T> p0, lpt_v3<T> p1, T a,
-                             bool &reach) {
+                             bool &reach, bool &obb) {
   reach = false;
+  obb = false;
   const int el = el0 + 1;
   if (el0 < 0 || el > g.nelv) return false;
   const int k0 = g.el_ptr[el - 1];
@@ -1106,11 +1194,13 @@ LPT_DEV bool lpt_broad_phase(const lpt_wall_geom<T> &g, int el0,
   const T eps = lpt_eps<T>();
   const T dl1 = fabs(dx.x) + fabs(dx.y) + fabs(dx.z);
   for (int k = k0; k < k1; k++) {
-    const T *rec = fr_of(g, g.el_facets[k - 1]);
+    const int f = g.el_facets[k - 1];
+    const T *rec = fr_of(g, f);
     /* x0 - c, with x0 = p0 - origin as in lpt_facet_intersect */
-    const lpt_v3<T> xc =
-      (p0 - mk3(rec[LPT_FR_ORIGIN], rec[LPT_FR_ORIGIN + 1],
-                rec[LPT_FR_ORIGIN + 2])) -
+    const lpt_v3<T> x0 =
+      p0 - mk3(rec[LPT_FR_ORIGIN], rec[LPT_FR_ORIGIN + 1],
+               rec[LPT_FR_ORIGIN + 2]);
+    const lpt_v3<T> xc = x0 -
       mk3(rec[LPT_FR_CENTER], rec[LPT_FR_CENTER + 1],
           rec[LPT_FR_CENTER + 2]);
     /* The box lies within the bounding sphere grown by the margins, so
@@ -1118,9 +1208,20 @@ LPT_DEV bool lpt_broad_phase(const lpt_wall_geom<T> &g, int el0,
     const T L = fabs(xc.x) + fabs(xc.y) + fabs(xc.z) + dl1 +
       (T) 2 * rec[LPT_FR_RADIUS] + fabs(a);
     if (lpt_obb_reject_fast(rec, xc, dx, a, (T) 64 * eps * L)) continue;
+    obb = true;
+    if (g.pc && lpt_subpatch_reject(g, f, x0, dx, a, dl1)) continue;
     return true;
   }
   return false;
+}
+
+/* Broad phase without the box diagnostic (HIP) */
+template<typename T>
+LPT_DEV bool lpt_broad_phase(const lpt_wall_geom<T> &g, int el0,
+                             lpt_v3<T> p0, lpt_v3<T> p1, T a,
+                             bool &reach) {
+  bool obb;
+  return lpt_broad_phase(g, el0, p0, p1, a, reach, obb);
 }
 
 #endif /* __LPT_WALL_INTERSECT_H__ */

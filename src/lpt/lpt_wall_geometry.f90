@@ -109,9 +109,11 @@ module lpt_wall_geometry
   integer, public, parameter :: LPT_WALL_NFR = 72
   !> Number of counters kept on the device (LPT_ST_* in
   !! lpt_wall_intersect.h): patches left unresolved, particles exceeding
-  !! the reach, and (CUDA, HIP) the fill level of the compacted index list
-  !! of the broad phase.
-  integer, public, parameter :: LPT_WALL_NSTATS = 3
+  !! the reach, (CUDA, HIP) the fill level of the compacted index list of
+  !! the broad phase, and (CUDA) the particles meeting a facet box in the
+  !! broad phase, those of them rejected by the subpatch bounds, the
+  !! particles that hit a wall and the number of wall contacts.
+  integer, public, parameter :: LPT_WALL_NSTATS = 7
   !> Largest lx supported by the device kernels.
   integer, public, parameter :: LPT_WALL_MAX_LX_DEVICE = 16
   !> Number of reals in a cached subpatch bound: bounding-sphere centre (3,
@@ -129,6 +131,16 @@ module lpt_wall_geometry
      integer(kind=i8) :: n_unresolved = 0_i8
      !> Particles exceeding the supported per-step displacement.
      integer(kind=i8) :: n_reach_exceeded = 0_i8
+     !> Broad phase of the last launch (CUDA): particles meeting a facet
+     !! box, those of them rejected by the subpatch bounds, and the
+     !! particles passed to the narrow phase.
+     integer :: last_obb = 0
+     integer :: last_subpatch = 0
+     integer :: last_kept = 0
+     !> Narrow phase of the last launch (CUDA): particles that hit a wall
+     !! and the number of wall contacts.
+     integer :: last_hits = 0
+     integer :: last_bounces = 0
   end type lpt_wall_stats_t
 
   !> High-order wall facets near the local mesh partition, including copies
@@ -2058,6 +2070,11 @@ contains
 
     call device_memcpy(this%dev_stats, this%stats_d, LPT_WALL_NSTATS, &
          DEVICE_TO_HOST, sync = .true.)
+    this%stats%last_kept = this%dev_stats(3)
+    this%stats%last_obb = this%dev_stats(4)
+    this%stats%last_subpatch = this%dev_stats(5)
+    this%stats%last_hits = this%dev_stats(6)
+    this%stats%last_bounces = this%dev_stats(7)
     if (all(this%dev_stats .eq. 0)) return
     this%stats%n_unresolved = this%stats%n_unresolved + &
          int(this%dev_stats(1), i8)
