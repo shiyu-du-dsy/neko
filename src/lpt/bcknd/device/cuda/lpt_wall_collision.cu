@@ -69,6 +69,24 @@ extern "C" {
     lpt_prof_valid = 0;
   }
 
+  /** Build the subpatch bound cache pc (LPT_NPC x nslot x nf) on the
+      device, blocking */
+  void cuda_lpt_wall_patch_cache(void *xf, void *fr, void *zg, int *lx,
+                                 int *nf, int *nslot, void *pc,
+                                 cudaStream_t strm) {
+    const size_t total = (size_t) (*nf) * (*nslot);
+    if (total == 0) return;
+    const int nt = 128;
+    size_t nb = (total + nt - 1) / nt;
+    if (nb > 65535 * 16) nb = 65535 * 16;
+    lpt_wall_pcache_kernel<real>
+      <<<(unsigned int) nb, nt, 0, strm>>>(
+          (real *) xf, (real *) fr, (real *) zg, *lx, *nf, *nslot,
+          (real *) pc);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaStreamSynchronize(strm));
+  }
+
   /** Fortran wrapper for the elastic particle-wall collisions:
       broad phase with compaction into ids (>= n entries), then the narrow
       phase for the kept particles */

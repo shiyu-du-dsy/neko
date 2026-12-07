@@ -639,16 +639,19 @@ Optional fields for this simcomp are:
   Defaults to `0.687`.
 - `wall_zone_indices`: boundary zone indices that should act as elastic rebound
   walls. This requires `inertia` to be `true`.
-- `wall_patch_cache_depth`: integer from 0 to 4, defaults to 2. The wall
+- `wall_patch_cache_depth`: integer from 0 to 4, defaults to 4. The wall
   collision search on curved wall facets subdivides each facet into a quadtree
   of patches (up to four levels) and bounds every patch by a sphere, a normal
   cone and a slab. The bounds of the patches up to this depth are computed
   once at initialisation (for all wall facets near the rank, including their
   periodic images) and reused in every step; deeper patches are bounded when
   needed. Depth `d` stores `(4^(d+1) - 4) / 3` patches of 10 reals per facet,
-  i.e. 20 at the default depth. `0` disables the cache. The cached bounds are
-  the ones the search would otherwise compute, so the setting only changes the
-  cost of the search.
+  i.e. 340 at the default depth. `0` disables the cache. The cached bounds are
+  the ones the search would otherwise compute. On CUDA, the same depth also
+  sets how deep the broad phase descends the patch quadtree, on the same
+  bounds, before passing a particle to the collision search, so a larger
+  depth rejects more particles early at the cost of memory and set-up time.
+  A smaller depth (e.g. `2`) reduces the memory and set-up time of the cache.
 - `interpolation`: sub-dictionary passed to the global interpolation setup.
 - `output_filename`: base name for the trajectory output. Defaults to the
   simcomp name.

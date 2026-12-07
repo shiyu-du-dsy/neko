@@ -239,8 +239,10 @@ contains
   !! (whole collision handling, device synchronised) and, on CUDA, the
   !! broad- and narrow-phase kernel times, the broad-phase counts
   !! (particles meeting a facet box, those of them rejected by the subpatch
-  !! bounds, and the particles passed to the narrow phase) and the
-  !! collisions (particles that hit a wall, number of wall contacts).
+  !! bounds, and the particles passed to the narrow phase), the
+  !! collisions (particles that hit a wall, number of wall contacts) and
+  !! the surface Newton solves of the narrow phase (calls, converged
+  !! calls, total iterations).
   !! @param t0 MPI_Wtime at the start of the collision handling.
   subroutine lpt_report_wall_diagnostics(wall_geom, t0)
     type(lpt_wall_geometry_t), intent(in) :: wall_geom
@@ -277,6 +279,11 @@ contains
              write(log_buf, '(A,I0,A,I0)') "LPT wall hits: particles ", &
                   wall_geom%stats%last_hits, ", bounces ", &
                   wall_geom%stats%last_bounces
+             call neko_log%message(log_buf)
+             write(log_buf, '(A,I0,A,I0,A,I0)') &
+                  "LPT wall Newton: calls ", wall_geom%stats%last_newton, &
+                  ", converged ", wall_geom%stats%last_newton_conv, &
+                  ", iterations ", wall_geom%stats%last_newton_iters
              call neko_log%message(log_buf)
           end if
        end if

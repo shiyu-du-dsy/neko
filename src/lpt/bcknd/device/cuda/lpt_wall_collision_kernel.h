@@ -127,6 +127,60 @@ lpt_wall_broad_kernel(
   }
 }
 
+/*
+ * Subpatch bound cache (lpt_wall_geometry_t%pcache) built on the device:
+ * one thread per (facet, slot), slots ordered as patch_slot in
+ * lpt_wall_geometry.f90 (depth by depth, quadtree code within a depth),
+ * the box from the same halvings as patch_box, the bounds from
+ * lpt_patch_bounds, the port of patch_bounds used by the narrow phase for
+ * the patches below the cache. Layout (LPT_NPC, nslot, nf).
+ */
+template<typename T>
+__global__ void lpt_wall_pcache_kernel(const T * __restrict__ xf,
+                                       const T * __restrict__ fr,
+                                       const T * __restrict__ zg,
+                                       const int lx, const int nf,
+                                       const int nslot, T * __restrict__ pc) {
+  lpt_wall_geom<T> g;
+  g.xf = xf;
+  g.fr = fr;
+  g.fi = 0;
+  g.zg = zg;
+  g.el_ptr = 0;
+  g.el_facets = 0;
+  g.el_radius = 0;
+  g.pc = 0;
+  g.pc_depth = 0;
+  g.lx = lx;
+  g.nelv = 0;
+
+  const size_t total = (size_t) nf * nslot;
+  for (size_t idx = blockIdx.x * (size_t) blockDim.x + threadIdx.x;
+       idx < total; idx += (size_t) blockDim.x * gridDim.x) {
+    const int f = (int) (idx / nslot) + 1;
+    const int slot = (int) (idx % nslot);
+    /* Depth and code: depth d holds the slots (4^d - 4)/3 .. */
+    int dep = 1;
+    while (((1 << (2 * (dep + 1))) - 4) / 3 <= slot) dep++;
+    const int cd = slot - ((1 << (2 * dep)) - 4) / 3;
+    T box[4] = {(T) -1, (T) 1, (T) -1, (T) 1};
+    for (int l = 1; l <= dep; l++) {
+      const int k = (cd >> (2 * (dep - l))) & 3;
+      const T sm = (T) 0.5 * (box[0] + box[1]);
+      const T tm = (T) 0.5 * (box[2] + box[3]);
+      if (k == 0 || k == 2) box[1] = sm; else box[0] = sm;
+      if (k < 2) box[3] = tm; else box[2] = tm;
+    }
+    lpt_v3<T> c, axis;
+    T r, theta, slab[2];
+    lpt_patch_bounds(g, f, box, c, r, axis, theta, slab);
+    T *o = pc + (size_t) LPT_NPC * idx;
+    o[0] = c.x; o[1] = c.y; o[2] = c.z; o[3] = r;
+    o[4] = axis.x; o[5] = axis.y; o[6] = axis.z; o[7] = theta;
+    o[8] = slab[0]; o[9] = slab[1];
+  }
+}
+
 /* Narrow phase over the compacted particle indices */
 template<typename T>
 __global__ void lpt_wall_collide_kernel(
@@ -217,6 +271,10 @@ __global__ void lpt_wall_collide_kernel(
     for (int i = 0; i < LPT_NSTATS; i++) {
       if (cnt.c[i] == 0) continue;
       atomicAdd(&stats[i], cnt.c[i]);
+    }
+    if (cnt.nw[LPT_NW_CALLS] > 0u) {
+      for (int i = 0; i < LPT_NNW; i++)
+        atomicAdd(&stats[LPT_ST_NEWTON + i], cnt.nw[i]);
     }
   }
 }

@@ -74,6 +74,7 @@
 module lpt_wall_geometry
   use num_types, only : rp, dp, i8
   use math, only : NEKO_EPS
+  use neko_config, only : NEKO_BCKND_CUDA
   use fast3d, only : fd_weights_full
   use mesh, only : mesh_t
   use dofmap, only : dofmap_t
@@ -112,15 +113,16 @@ module lpt_wall_geometry
   !! the reach, (CUDA, HIP) the fill level of the compacted index list of
   !! the broad phase, and (CUDA) the particles meeting a facet box in the
   !! broad phase, those of them rejected by the subpatch bounds, the
-  !! particles that hit a wall and the number of wall contacts.
-  integer, public, parameter :: LPT_WALL_NSTATS = 7
+  !! particles that hit a wall, the number of wall contacts, and the
+  !! surface Newton solves (calls, converged, iterations).
+  integer, public, parameter :: LPT_WALL_NSTATS = 10
   !> Largest lx supported by the device kernels.
   integer, public, parameter :: LPT_WALL_MAX_LX_DEVICE = 16
   !> Number of reals in a cached subpatch bound: bounding-sphere centre (3,
   !! facet-local) and radius, normal-cone axis (3) and half-angle, slab (2).
   integer, public, parameter :: LPT_WALL_NPC = 10
   !> Default depth of the subpatch bound cache.
-  integer, public, parameter :: LPT_WALL_PC_DEPTH_DEFAULT = 2
+  integer, public, parameter :: LPT_WALL_PC_DEPTH_DEFAULT = 4
   !> Newton solve outcomes.
   integer, parameter :: NEWTON_CONVERGED = 0, NEWTON_SINGULAR = 1, &
        NEWTON_NOT_CONVERGED = 2, NEWTON_OUTSIDE = 3
@@ -141,6 +143,11 @@ module lpt_wall_geometry
      !! and the number of wall contacts.
      integer :: last_hits = 0
      integer :: last_bounces = 0
+     !> Surface Newton solves of the last launch (CUDA): calls, converged
+     !! calls and total iterations.
+     integer :: last_newton = 0
+     integer :: last_newton_conv = 0
+     integer :: last_newton_iters = 0
   end type lpt_wall_stats_t
 
   !> High-order wall facets near the local mesh partition, including copies
@@ -370,7 +377,13 @@ contains
     if (c_associated(this%el_radius_d)) then
        call device_unmap(this%el_radius, this%el_radius_d)
     end if
-    if (c_associated(this%pc_d)) call device_unmap(this%pcache, this%pc_d)
+    if (c_associated(this%pc_d)) then
+       if (allocated(this%pcache)) then
+          call device_unmap(this%pcache, this%pc_d)
+       else
+          call device_free(this%pc_d)
+       end if
+    end if
     if (c_associated(this%stats_d)) then
        call device_unmap(this%dev_stats, this%stats_d)
     end if
@@ -1311,7 +1324,7 @@ contains
           axis = this%cone_axis(:, f)
           theta = this%cone_angle(f)
           slab = this%slab(:, f)
-       else if (dep .le. this%pc_depth) then
+       else if (dep .le. this%pc_depth .and. allocated(this%pcache)) then
           slot = patch_slot(dep, cd)
           c = this%pcache(1:3, slot, f)
           r = this%pcache(4, slot, f)
@@ -2015,8 +2028,9 @@ contains
     call device_map(this%el_radius, this%el_radius_d, size(this%el_radius))
     call device_memcpy(this%el_radius, this%el_radius_d, &
          size(this%el_radius), HOST_TO_DEVICE, sync = .false.)
-    ! Subpatch bound cache, uploaded once and read-only afterwards.
-    if (this%pc_depth .gt. 0) then
+    ! Subpatch bound cache, uploaded once and read-only afterwards (built
+    ! on the device instead on CUDA, see lpt_wall_patch_cache_device).
+    if (this%pc_depth .gt. 0 .and. allocated(this%pcache)) then
        call device_map(this%pcache, this%pc_d, size(this%pcache))
        call device_memcpy(this%pcache, this%pc_d, size(this%pcache), &
             HOST_TO_DEVICE, sync = .false.)
@@ -2075,6 +2089,9 @@ contains
     this%stats%last_subpatch = this%dev_stats(5)
     this%stats%last_hits = this%dev_stats(6)
     this%stats%last_bounces = this%dev_stats(7)
+    this%stats%last_newton = this%dev_stats(8)
+    this%stats%last_newton_conv = this%dev_stats(9)
+    this%stats%last_newton_iters = this%dev_stats(10)
     if (all(this%dev_stats .eq. 0)) return
     this%stats%n_unresolved = this%stats%n_unresolved + &
          int(this%dev_stats(1), i8)
@@ -2140,6 +2157,9 @@ contains
     this%pc_depth = depth
     this%pc_nslot = (4**(depth + 1) - 4) / 3
     if (depth .eq. 0) return
+    ! CUDA: built on the device after to_device
+    ! (lpt_wall_patch_cache_device), no host copy.
+    if (NEKO_BCKND_CUDA .eq. 1) return
     t0 = MPI_Wtime()
     allocate(this%pcache(LPT_WALL_NPC, this%pc_nslot, &
          max(this%n_facets, 1)))

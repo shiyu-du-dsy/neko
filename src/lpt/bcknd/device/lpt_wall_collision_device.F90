@@ -41,10 +41,12 @@ module lpt_wall_collision_device
   use vector, only : vector_t
   use utils, only : neko_error
   use device, only : glb_cmd_queue
-  use num_types, only : rp, c_rp, i8
-  use lpt_wall_geometry, only : lpt_wall_geometry_t
+  use num_types, only : rp, dp, c_rp, i8
+  use lpt_wall_geometry, only : lpt_wall_geometry_t, LPT_WALL_NPC
+  use device, only : device_alloc
+  use mpi_f08, only : MPI_Wtime
   use, intrinsic :: iso_c_binding, only : c_int, c_ptr, c_associated, &
-       c_float
+       c_float, c_size_t
   implicit none
   private
 
@@ -172,6 +174,15 @@ module lpt_wall_collision_device
 
 #ifdef HAVE_CUDA
   interface
+     !> Build the subpatch bound cache on the device.
+     subroutine cuda_lpt_wall_patch_cache(xf, fr, zg, lx, nf, nslot, pc, &
+          strm) bind(c, name = 'cuda_lpt_wall_patch_cache')
+       use, intrinsic :: iso_c_binding
+       implicit none
+       type(c_ptr), value :: xf, fr, zg, pc, strm
+       integer(c_int) :: lx, nf, nslot
+     end subroutine cuda_lpt_wall_patch_cache
+
      !> Enable or disable the CUDA kernel timers.
      subroutine cuda_lpt_wall_prof(on) bind(c, name = 'cuda_lpt_wall_prof')
        use, intrinsic :: iso_c_binding
@@ -190,9 +201,35 @@ module lpt_wall_collision_device
 #endif
 
   public :: lpt_wall_collide_device, lpt_wall_prof_device, &
-       lpt_wall_prof_times_device
+       lpt_wall_prof_times_device, lpt_wall_patch_cache_device
 
 contains
+
+  !> Build the subpatch bound cache directly on the device (CUDA), after
+  !! lpt_wall_geometry_t%to_device, when init left it to the device (no
+  !! host copy). The same bounds as the host build (patch_bounds), up to
+  !! round-off. Nothing to do on the other backends, which build it on the
+  !! host and upload it in to_device.
+  subroutine lpt_wall_patch_cache_device(g)
+    type(lpt_wall_geometry_t), intent(inout) :: g
+#ifdef HAVE_CUDA
+    integer(c_int) :: lx_, nf_, nslot_
+    real(kind=dp) :: t0
+
+    if (g%pc_depth .lt. 1 .or. c_associated(g%pc_d) .or. &
+         allocated(g%pcache)) return
+    t0 = MPI_Wtime()
+    call device_alloc(g%pc_d, int(LPT_WALL_NPC, c_size_t) * &
+         int(g%pc_nslot, c_size_t) * int(max(g%n_facets, 1), c_size_t) * &
+         int(storage_size(1.0_rp) / 8, c_size_t))
+    lx_ = int(g%lx, c_int)
+    nf_ = int(g%n_facets, c_int)
+    nslot_ = int(g%pc_nslot, c_int)
+    call cuda_lpt_wall_patch_cache(g%xf_d, g%fr_d, g%zg_d, lx_, nf_, &
+         nslot_, g%pc_d, glb_cmd_queue)
+    g%pc_time = real(MPI_Wtime() - t0, rp)
+#endif
+  end subroutine lpt_wall_patch_cache_device
 
   !> Enable or disable the device kernel timers of the wall collisions
   !! (CUDA; no effect on the other backends).

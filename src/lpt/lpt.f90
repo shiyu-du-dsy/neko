@@ -58,6 +58,7 @@ module lpt
   use lpt_migrate, only : lpt_migrate_t, LPT_MIGRATE_TO_OWNER, &
        LPT_MIGRATE_NONE
   use lpt_output, only : lpt_output_t
+  use lpt_wall_collision_device, only : lpt_wall_patch_cache_device
   use lpt_wall_geometry, only : lpt_wall_geometry_t, LPT_WALL_NPC, &
        LPT_WALL_PC_DEPTH_DEFAULT
   use neko_config, only : NEKO_BCKND_DEVICE
@@ -295,7 +296,10 @@ contains
          call this%wall_geom%init(this%msh, this%dm_Xh, this%coef, &
               this%wall_facet_mask, images, this%wall_patch_cache_depth)
        end block
-       if (NEKO_BCKND_DEVICE .eq. 1) call this%wall_geom%to_device()
+       if (NEKO_BCKND_DEVICE .eq. 1) then
+          call this%wall_geom%to_device()
+          call lpt_wall_patch_cache_device(this%wall_geom)
+       end if
     end if
     call this%migration%migrate_particles(this%global_interp, &
          this%periodic_bc, this%inertia, this%particles)

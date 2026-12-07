@@ -104,10 +104,13 @@
    and the total number of wall contacts (bounces) */
 #define LPT_ST_HITS 5
 #define LPT_ST_BOUNCES 6
-/* Deepest cached subpatch level visited by the broad phase */
-#ifndef LPT_BROAD_PC_DEPTH
-#define LPT_BROAD_PC_DEPTH 4
-#endif
+/* Surface Newton solves of the narrow phase (CUDA): calls, converged
+   calls and total iterations (LPT_NW_* entries of lpt_wall_cnt::nw) */
+#define LPT_ST_NEWTON 7
+#define LPT_NW_CALLS 0
+#define LPT_NW_CONV 1
+#define LPT_NW_ITERS 2
+#define LPT_NNW 3
 
 template<typename T> LPT_DEV T lpt_eps();
 template<> LPT_DEV float lpt_eps<float>() { return 1.1920929e-7f; }
@@ -175,10 +178,19 @@ LPT_DEV const T *pc_of(const lpt_wall_geom<T> &g, int f, int dep, int cd) {
     ((size_t) lpt_pc_nslot(g.pc_depth) * (f - 1) + slot);
 }
 
-/* Per-thread counters, added to the global ones once per particle */
+/* Per-thread counters, added to the global ones once per particle; nw
+   counts the surface Newton solves (profiler, CUDA) */
 struct lpt_wall_cnt {
   unsigned int c[LPT_NSTATS];
+  unsigned int nw[LPT_NNW] = {0u, 0u, 0u};
 };
+
+/* Count one surface Newton solve */
+LPT_DEV void lpt_cnt_newton(lpt_wall_cnt &cnt, int status, int iters) {
+  cnt.nw[LPT_NW_CALLS] += 1u;
+  if (status == LPT_NEWTON_CONVERGED) cnt.nw[LPT_NW_CONV] += 1u;
+  cnt.nw[LPT_NW_ITERS] += (unsigned int) (iters > 0 ? iters : 0);
+}
 
 template<typename T>
 LPT_DEV const T *fr_of(const lpt_wall_geom<T> &g, int f) {
@@ -853,11 +865,13 @@ LPT_DEV void lpt_facet_intersect(const lpt_wall_geom<T> &g, int f,
       int iters;
       int status = lpt_newton(g, f, x0, dx, a, box, s0, t0, al0, false, s,
                               t, al, nrm, iters);
+      lpt_cnt_newton(cnt, status, iters);
       if ((status == LPT_NEWTON_SINGULAR ||
            status == LPT_NEWTON_NOT_CONVERGED) && a > (T) 0 &&
           rec[LPT_FR_PLANAR] == (T) 0) {
         status = lpt_newton(g, f, x0, dx, a, box, s0, t0, al0, true, s, t,
                             al, nrm, iters);
+        lpt_cnt_newton(cnt, status, iters);
       }
       bool valid = false;
       if (status == LPT_NEWTON_CONVERGED)
@@ -866,6 +880,7 @@ LPT_DEV void lpt_facet_intersect(const lpt_wall_geom<T> &g, int f,
       if (!valid && !graph && dep == LPT_PATCH_MAX_DEPTH) {
         status = lpt_newton(g, f, x0, dx, a, box, sm, tm, a_out, a > (T) 0,
                             s, t, al, nrm, iters);
+        lpt_cnt_newton(cnt, status, iters);
         if (status == LPT_NEWTON_CONVERGED)
           valid = lpt_accept(s, t, al, nrm, dx, tol_st, tol_al, alpha,
                              found, nc);
@@ -1083,10 +1098,13 @@ LPT_DEV bool lpt_obb_reject_fast(const T *rec, lpt_v3<T> xc, lpt_v3<T> dx,
 }
 
 /*
- * Whether the cached subpatch bounds prove that the path x0 -> x0 + dx
- * (facet-local, x0 = p0 - origin) of a particle of radius a stays farther
- * than a from facet f. The facet is covered by its four level-1 subpatches,
- * each by its four children, and so on; a subpatch is excluded when
+ * Whether the patch bounds prove that the path x0 -> x0 + dx (facet-local,
+ * x0 = p0 - origin) of a particle of radius a stays farther than a from
+ * facet f. Same quadtree and same bound records as the narrow-phase
+ * descent (lpt_facet_intersect): the root (depth 0) is the whole facet with
+ * the bounding sphere, cone axis and slab of its record fr, each deeper
+ * patch the cached subpatch record pc_of(g, f, dep, cd). A patch is
+ * excluded when
  *
  *   - the swept particle lies entirely on the fluid side of its lower slab
  *     bound (contact plane): max(h(x0), h(x0 + dx)) + a + tol < slab[0],
@@ -1096,41 +1114,54 @@ LPT_DEV bool lpt_obb_reject_fast(const T *rec, lpt_v3<T> xc, lpt_v3<T> dx,
  *     centre (distance to the closest point of the segment).
  *
  * These are the two tests that open every patch of the narrow-phase
- * descent (lpt_facet_intersect), with the inequalities tightened by tol,
- * so a subpatch excluded here is excluded there too. The facet is rejected
- * only when every subpatch at the deepest visited level (LPT_BROAD_PC_DEPTH,
- * at most the cache depth) descends from excluded ones; the first leaf
- * that survives ends the search. Iterative depth-first traversal, no
- * patch bounds are computed. tol covers the round-off of the projections
- * and of the closest-point parameter, as in lpt_broad_phase.
+ * descent, with the inequalities tightened by tol, so a patch excluded
+ * here is excluded there too. The facet is rejected only when every patch
+ * at the cache depth g.pc_depth (wall_patch_cache_depth of the case file)
+ * descends from excluded ones; the first leaf that survives ends
+ * the search. Iterative depth-first traversal, no patch bounds are
+ * computed. tol covers the round-off of the projections and of the
+ * closest-point parameter, as in lpt_broad_phase.
  */
 template<typename T>
 LPT_DEV bool lpt_subpatch_reject(const lpt_wall_geom<T> &g, int f,
-                                 lpt_v3<T> x0, lpt_v3<T> dx, T a, T dl1) {
-  const int dmax = g.pc_depth < LPT_BROAD_PC_DEPTH ? g.pc_depth
-    : LPT_BROAD_PC_DEPTH;
+                                 const T *rec, lpt_v3<T> x0, lpt_v3<T> dx,
+                                 T a, T dl1) {
+  const int dmax = g.pc_depth < LPT_PATCH_MAX_DEPTH ? g.pc_depth
+    : LPT_PATCH_MAX_DEPTH;
   if (dmax < 1) return false;
   const T eps = lpt_eps<T>();
   const T dd = dot3(dx, dx);
-  /* Pending subpatches, (depth << 16) | code: at most three siblings per
+  /* Pending patches, (depth << 16) | code: at most three siblings per
      level plus the four children of the last one */
-  int stack[3 * LPT_BROAD_PC_DEPTH + 1];
-  int top = -1;
-  for (int k = 3; k >= 0; k--) stack[++top] = (1 << 16) | k;
+  int stack[3 * LPT_PATCH_MAX_DEPTH + 1];
+  int top = 0;
+  stack[0] = 0;
   while (top >= 0) {
     const int dep = stack[top] >> 16;
     const int cd = stack[top] & 0xffff;
     top--;
-    const T *pb = pc_of(g, f, dep, cd);
-    const lpt_v3<T> xc = x0 - mk3(pb[0], pb[1], pb[2]);
-    const T r = pb[3];
+    lpt_v3<T> c, ax;
+    T r, slab0;
+    if (dep == 0) {
+      c = mk3(rec[LPT_FR_CENTER], rec[LPT_FR_CENTER + 1],
+              rec[LPT_FR_CENTER + 2]);
+      r = rec[LPT_FR_RADIUS];
+      ax = mk3(rec[LPT_FR_AXIS], rec[LPT_FR_AXIS + 1], rec[LPT_FR_AXIS + 2]);
+      slab0 = rec[LPT_FR_SLAB];
+    } else {
+      const T *pb = pc_of(g, f, dep, cd);
+      c = mk3(pb[0], pb[1], pb[2]);
+      r = pb[3];
+      ax = mk3(pb[4], pb[5], pb[6]);
+      slab0 = pb[8];
+    }
+    const lpt_v3<T> xc = x0 - c;
     const T tol = (T) 64 * eps *
       (fabs(xc.x) + fabs(xc.y) + fabs(xc.z) + dl1 + (T) 2 * r + fabs(a));
     /* Contact plane */
-    const lpt_v3<T> ax = mk3(pb[4], pb[5], pb[6]);
     const T h0 = dot3(xc, ax);
     const T h1 = h0 + dot3(dx, ax);
-    if (lpt_max(h0, h1) + a + tol < pb[8]) continue;
+    if (lpt_max(h0, h1) + a + tol < slab0) continue;
     /* Bounding sphere */
     const T t = lpt_clamp(-dot3(xc, dx) / dd, (T) 0, (T) 1);
     const lpt_v3<T> q = xc + t * dx;
@@ -1149,8 +1180,10 @@ LPT_DEV bool lpt_subpatch_reject(const lpt_wall_geom<T> &g, int f,
  * when lpt_collide would leave the particle untouched: no owner element,
  * no candidate facet, no motion, or a first-bounce path that, for every
  * candidate facet, misses its oriented bounding box (grown by a) or, when
- * the subpatch bounds are cached (g.pc, CUDA), every cached subpatch at
- * the visited depth (lpt_subpatch_reject). The box test is the first test
+ * the subpatch bounds are cached (g.pc, CUDA), the exact box clipping of
+ * the narrow phase (lpt_obb_miss) or every patch of the narrow-phase
+ * quadtree at the visited depth, from the whole facet down
+ * (lpt_subpatch_reject). The box test is the first test
  * of lpt_facet_intersect and rejects a facet before any other work (rim
  * tests included); without a first hit there is no further bounce, so
  * nothing else is skipped.
@@ -1208,8 +1241,14 @@ LPT_DEV bool lpt_broad_phase(const lpt_wall_geom<T> &g, int el0,
     const T L = fabs(xc.x) + fabs(xc.y) + fabs(xc.z) + dl1 +
       (T) 2 * rec[LPT_FR_RADIUS] + fabs(a);
     if (lpt_obb_reject_fast(rec, xc, dx, a, (T) 64 * eps * L)) continue;
+    if (g.pc) {
+      /* With the cache: the narrow phase's own box test (exact clipping),
+         then its patch descent on the same bounds */
+      if (lpt_obb_miss(rec, xc, dx, a, (T) 64 * eps * L)) continue;
+      obb = true;
+      if (lpt_subpatch_reject(g, f, rec, x0, dx, a, dl1)) continue;
+    }
     obb = true;
-    if (g.pc && lpt_subpatch_reject(g, f, x0, dx, a, dl1)) continue;
     return true;
   }
   return false;
