@@ -81,6 +81,7 @@ lpt_wall_broad_kernel(
     const T * __restrict__ d,
     const int n,
     int * __restrict__ ids,
+    int * __restrict__ hints,
     unsigned int * __restrict__ stats) {
 
   lpt_wall_geom<T> g;
@@ -103,11 +104,12 @@ lpt_wall_broad_kernel(
     bool keep = false;
     bool reach = false;
     bool obb = false;
+    int hint = 0;
     if (p < n)
       keep = lpt_broad_phase<T>(g, el_list[p],
                                 mk3(x_old[p], y_old[p], z_old[p]),
                                 mk3(x[p], y[p], z[p]), (T) 0.5 * d[p],
-                                reach, obb);
+                                reach, obb, hint);
     if (reach) atomicAdd(&stats[LPT_ST_REACH], 1u);
     /* Box and subpatch diagnostics, one atomic per warp */
     const unsigned int m_obb = __ballot_sync(0xffffffffu, obb);
@@ -122,7 +124,11 @@ lpt_wall_broad_kernel(
       unsigned int off = 0;
       if (lane == leader) off = atomicAdd(&stats[LPT_ST_NCAND], __popc(mask));
       off = __shfl_sync(0xffffffffu, off, leader);
-      if (keep) ids[off + __popc(mask & ((1u << lane) - 1u))] = p;
+      if (keep) {
+        const unsigned int pos = off + __popc(mask & ((1u << lane) - 1u));
+        ids[pos] = p;
+        hints[pos] = hint;
+      }
     }
   }
 }
@@ -163,14 +169,8 @@ __global__ void lpt_wall_pcache_kernel(const T * __restrict__ xf,
     int dep = 1;
     while (((1 << (2 * (dep + 1))) - 4) / 3 <= slot) dep++;
     const int cd = slot - ((1 << (2 * dep)) - 4) / 3;
-    T box[4] = {(T) -1, (T) 1, (T) -1, (T) 1};
-    for (int l = 1; l <= dep; l++) {
-      const int k = (cd >> (2 * (dep - l))) & 3;
-      const T sm = (T) 0.5 * (box[0] + box[1]);
-      const T tm = (T) 0.5 * (box[2] + box[3]);
-      if (k == 0 || k == 2) box[1] = sm; else box[0] = sm;
-      if (k < 2) box[3] = tm; else box[2] = tm;
-    }
+    T box[4];
+    lpt_patch_box(dep, cd, box);
     lpt_v3<T> c, axis;
     T r, theta, slab[2];
     lpt_patch_bounds(g, f, box, c, r, axis, theta, slab);
@@ -228,6 +228,7 @@ __global__ void lpt_wall_collide_kernel(
     const int lag_len,
     const T e_n,
     const int * __restrict__ ids,
+    const int * __restrict__ hints,
     unsigned int * __restrict__ stats) {
 
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -260,7 +261,7 @@ __global__ void lpt_wall_collide_kernel(
                                    acc_ylag, acc_zlag, acc_xlaglag,
                                    acc_ylaglag, acc_zlaglag, u_old, v_old,
                                    w_old, acc_x, acc_y, acc_z, lag_len, e_n,
-                                   cnt, false);
+                                   cnt, false, hints[j]);
     if (nh > 0) {
       atomicAdd(&stats[LPT_ST_HITS], 1u);
       atomicAdd(&stats[LPT_ST_BOUNCES], (unsigned int) nh);
@@ -272,10 +273,11 @@ __global__ void lpt_wall_collide_kernel(
       if (cnt.c[i] == 0) continue;
       atomicAdd(&stats[i], cnt.c[i]);
     }
-    if (cnt.nw[LPT_NW_CALLS] > 0u) {
-      for (int i = 0; i < LPT_NNW; i++)
-        atomicAdd(&stats[LPT_ST_NEWTON + i], cnt.nw[i]);
+    for (int i = 0; i < LPT_NNW; i++) {
+      if (cnt.nw[i] == 0u) continue;
+      atomicAdd(&stats[LPT_ST_NEWTON + i], cnt.nw[i]);
     }
+    atomicMax(&stats[LPT_ST_PATCH_MAX], cnt.nw[LPT_NW_PATCHES]);
   }
 }
 

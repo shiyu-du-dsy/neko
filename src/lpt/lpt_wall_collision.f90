@@ -280,11 +280,28 @@ contains
                   wall_geom%stats%last_hits, ", bounces ", &
                   wall_geom%stats%last_bounces
              call neko_log%message(log_buf)
-             write(log_buf, '(A,I0,A,I0,A,I0)') &
-                  "LPT wall Newton: calls ", wall_geom%stats%last_newton, &
-                  ", converged ", wall_geom%stats%last_newton_conv, &
-                  ", iterations ", wall_geom%stats%last_newton_iters
-             call neko_log%message(log_buf)
+             associate(nw => wall_geom%stats%last_nw)
+               write(log_buf, '(A,I0,A,I0,A,I0,A,I0)') &
+                    "LPT wall Newton: calls ", nw(1), ", conv ", nw(2), &
+                    ", accepted ", nw(7), ", iters ", nw(3)
+               call neko_log%message(log_buf)
+               write(log_buf, '(A,I0,A,I0,A,I0)') &
+                    "LPT wall Newton fail: singular ", nw(4), &
+                    ", not converged ", nw(5), ", outside ", nw(6)
+               call neko_log%message(log_buf)
+               write(log_buf, '(A,I0,A,I0,A,I0)') &
+                    "LPT wall Newton hinted: calls ", nw(8), ", conv ", &
+                    nw(9), ", iters ", nw(10)
+               call neko_log%message(log_buf)
+               write(log_buf, '(A,I0,A,I0,A,I0)') &
+                    "LPT wall rim: calls ", nw(11), ", edge solves ", &
+                    nw(12), ", iters ", nw(13)
+               call neko_log%message(log_buf)
+               write(log_buf, '(A,I0,A,I0)') &
+                    "LPT wall patches: visited ", nw(14), &
+                    ", max per particle ", wall_geom%stats%last_patch_max
+               call neko_log%message(log_buf)
+             end associate
           end if
        end if
     end if

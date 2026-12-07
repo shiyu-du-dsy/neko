@@ -113,9 +113,11 @@ module lpt_wall_geometry
   !! the reach, (CUDA, HIP) the fill level of the compacted index list of
   !! the broad phase, and (CUDA) the particles meeting a facet box in the
   !! broad phase, those of them rejected by the subpatch bounds, the
-  !! particles that hit a wall, the number of wall contacts, and the
-  !! surface Newton solves (calls, converged, iterations).
-  integer, public, parameter :: LPT_WALL_NSTATS = 10
+  !! particles that hit a wall, the number of wall contacts, the
+  !! narrow-phase work counters (LPT_WALL_NNW, LPT_NW_* in
+  !! lpt_wall_intersect.h) and the largest patch count of one particle.
+  integer, public, parameter :: LPT_WALL_NNW = 14
+  integer, public, parameter :: LPT_WALL_NSTATS = 7 + LPT_WALL_NNW + 1
   !> Largest lx supported by the device kernels.
   integer, public, parameter :: LPT_WALL_MAX_LX_DEVICE = 16
   !> Number of reals in a cached subpatch bound: bounding-sphere centre (3,
@@ -143,11 +145,14 @@ module lpt_wall_geometry
      !! and the number of wall contacts.
      integer :: last_hits = 0
      integer :: last_bounces = 0
-     !> Surface Newton solves of the last launch (CUDA): calls, converged
-     !! calls and total iterations.
-     integer :: last_newton = 0
-     integer :: last_newton_conv = 0
-     integer :: last_newton_iters = 0
+     !> Narrow-phase work of the last launch (CUDA), in the order of the
+     !! LPT_NW_* counters of lpt_wall_intersect.h: surface Newton calls,
+     !! converged, iterations, singular, not converged, outside, accepted,
+     !! hinted calls, hinted converged, hinted iterations, rim calls, rim
+     !! Newton solves, rim iterations, patches visited.
+     integer :: last_nw(LPT_WALL_NNW) = 0
+     !> Largest number of patches visited for one particle (last launch).
+     integer :: last_patch_max = 0
   end type lpt_wall_stats_t
 
   !> High-order wall facets near the local mesh partition, including copies
@@ -241,7 +246,10 @@ module lpt_wall_geometry
      type(c_ptr) :: normals_d = C_NULL_PTR
      integer :: scratch_cap = 0
      !> Compacted indices of the particles kept by the broad phase (CUDA,
-     !! HIP), for up to cand_cap particles; persistent, grown when needed.
+     !! HIP), for up to cand_cap particles, followed at offset n by their
+     !! broad-phase patch hints (CUDA, LPT_WALL_BROAD_HINT in
+     !! lpt_wall_intersect.h); 2 cand_cap integers, persistent, grown when
+     !! needed.
      type(c_ptr) :: cand_d = C_NULL_PTR
      integer :: cand_cap = 0
      !> Device copies.
@@ -2071,7 +2079,9 @@ contains
     if (n .le. this%cand_cap) return
     if (c_associated(this%cand_d)) call device_free(this%cand_d)
     cap = max(n, (3 * this%cand_cap) / 2)
-    call device_alloc(this%cand_d, int(cap, c_size_t) * 4_c_size_t)
+    ! Indices, followed (CUDA) by the broad-phase patch hints at offset n.
+    call device_alloc(this%cand_d, 2_c_size_t * int(cap, c_size_t) * &
+         4_c_size_t)
     this%cand_cap = cap
 
   end subroutine lpt_wall_reserve_candidates
@@ -2089,9 +2099,8 @@ contains
     this%stats%last_subpatch = this%dev_stats(5)
     this%stats%last_hits = this%dev_stats(6)
     this%stats%last_bounces = this%dev_stats(7)
-    this%stats%last_newton = this%dev_stats(8)
-    this%stats%last_newton_conv = this%dev_stats(9)
-    this%stats%last_newton_iters = this%dev_stats(10)
+    this%stats%last_nw = this%dev_stats(8:7 + LPT_WALL_NNW)
+    this%stats%last_patch_max = this%dev_stats(8 + LPT_WALL_NNW)
     if (all(this%dev_stats .eq. 0)) return
     this%stats%n_unresolved = this%stats%n_unresolved + &
          int(this%dev_stats(1), i8)

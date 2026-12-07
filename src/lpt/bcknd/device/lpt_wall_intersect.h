@@ -104,13 +104,38 @@
    and the total number of wall contacts (bounces) */
 #define LPT_ST_HITS 5
 #define LPT_ST_BOUNCES 6
-/* Surface Newton solves of the narrow phase (CUDA): calls, converged
-   calls and total iterations (LPT_NW_* entries of lpt_wall_cnt::nw) */
+/* Narrow-phase work counters (CUDA profiler), the LPT_NW_* entries of
+   lpt_wall_cnt::nw, summed into stats from LPT_ST_NEWTON on:
+   surface Newton solves (calls, converged, iterations, outcome of the
+   others, accepted roots, and the calls started from the broad-phase
+   hint), the edge and corner search (lpt_rim calls, edge Newton solves
+   and their Jacobian steps) and the patches popped in the descent. The
+   largest number of patches of one particle is kept by atomicMax in
+   LPT_ST_PATCH_MAX. */
 #define LPT_ST_NEWTON 7
 #define LPT_NW_CALLS 0
 #define LPT_NW_CONV 1
 #define LPT_NW_ITERS 2
-#define LPT_NNW 3
+#define LPT_NW_SING 3
+#define LPT_NW_NCONV 4
+#define LPT_NW_OUT 5
+#define LPT_NW_ACCEPT 6
+#define LPT_NW_HCALLS 7
+#define LPT_NW_HCONV 8
+#define LPT_NW_HITERS 9
+#define LPT_NW_RIM 10
+#define LPT_NW_RIM_SOLVES 11
+#define LPT_NW_RIM_ITERS 12
+#define LPT_NW_PATCHES 13
+#define LPT_NNW 14
+#define LPT_ST_PATCH_MAX (LPT_ST_NEWTON + LPT_NNW)
+/* Broad-phase patch hint for the narrow-phase Newton guess (CUDA): the
+   first leaf patch of the cache that the broad phase could not exclude,
+   encoded as (facet << 8) | quadtree code at the cache depth, 0 if none.
+   Define as 0 to disable (the narrow phase then uses its own guesses). */
+#ifndef LPT_WALL_BROAD_HINT
+#define LPT_WALL_BROAD_HINT 1
+#endif
 
 template<typename T> LPT_DEV T lpt_eps();
 template<> LPT_DEV float lpt_eps<float>() { return 1.1920929e-7f; }
@@ -182,14 +207,27 @@ LPT_DEV const T *pc_of(const lpt_wall_geom<T> &g, int f, int dep, int cd) {
    counts the surface Newton solves (profiler, CUDA) */
 struct lpt_wall_cnt {
   unsigned int c[LPT_NSTATS];
-  unsigned int nw[LPT_NNW] = {0u, 0u, 0u};
+  unsigned int nw[LPT_NNW] = {};
 };
 
-/* Count one surface Newton solve */
-LPT_DEV void lpt_cnt_newton(lpt_wall_cnt &cnt, int status, int iters) {
+/* Count one surface Newton solve; hinted: started from the broad-phase
+   hint */
+LPT_DEV void lpt_cnt_newton(lpt_wall_cnt &cnt, int status, int iters,
+                            bool hinted) {
+  const unsigned int it = (unsigned int) (iters > 0 ? iters : 0);
   cnt.nw[LPT_NW_CALLS] += 1u;
-  if (status == LPT_NEWTON_CONVERGED) cnt.nw[LPT_NW_CONV] += 1u;
-  cnt.nw[LPT_NW_ITERS] += (unsigned int) (iters > 0 ? iters : 0);
+  cnt.nw[LPT_NW_ITERS] += it;
+  switch (status) {
+  case LPT_NEWTON_CONVERGED: cnt.nw[LPT_NW_CONV] += 1u; break;
+  case LPT_NEWTON_SINGULAR: cnt.nw[LPT_NW_SING] += 1u; break;
+  case LPT_NEWTON_OUTSIDE: cnt.nw[LPT_NW_OUT] += 1u; break;
+  default: cnt.nw[LPT_NW_NCONV] += 1u; break;
+  }
+  if (hinted) {
+    cnt.nw[LPT_NW_HCALLS] += 1u;
+    cnt.nw[LPT_NW_HITERS] += it;
+    if (status == LPT_NEWTON_CONVERGED) cnt.nw[LPT_NW_HCONV] += 1u;
+  }
 }
 
 template<typename T>
@@ -605,6 +643,7 @@ LPT_DEV void lpt_rim(const lpt_wall_geom<T> &g, int f, lpt_v3<T> x0,
   const T *rec = fr_of(g, f);
   const T xmax = lpt_max(fabs(x0.x), lpt_max(fabs(x0.y), fabs(x0.z)));
   const T tolf = (T) 64 * eps * (rec[LPT_FR_SCALE] + xmax);
+  cnt.nw[LPT_NW_RIM] += 1u;
 
   for (int k = 1; k <= 4; k++) {
     const lpt_v3<T> e0 = fr3(g, f, LPT_FR_CX + 3 * (k - 1));
@@ -660,6 +699,7 @@ LPT_DEV void lpt_rim(const lpt_wall_geom<T> &g, int f, lpt_v3<T> x0,
       al = lpt_clamp(attempt == 1 ? al_entry : al_close, (T) -0.5, (T) 1.5);
       conv = false;
       status = LPT_NEWTON_NOT_CONVERGED;
+      cnt.nw[LPT_NW_RIM_SOLVES] += 1u;
       lpt_v3<T> e, ep, epp;
       lpt_edge_point(g, f, k, u, e, ep, epp);
       rr = x0 + al * dx - e;
@@ -683,6 +723,7 @@ LPT_DEV void lpt_rim(const lpt_wall_geom<T> &g, int f, lpt_v3<T> x0,
           if (g1 > (T) 0) status = LPT_NEWTON_OUTSIDE;
           break;
         }
+        cnt.nw[LPT_NW_RIM_ITERS] += 1u;
         const T dal = -(j22 * g1 - j12 * g2) / det;
         const T du = -(j11 * g2 - j21 * g1) / det;
         T lam = 1, altry = al, utry = u, g1t = g1, g2t = g2, gnt = gn;
@@ -779,13 +820,32 @@ LPT_DEV bool lpt_obb_miss(const T *rec, lpt_v3<T> xc, lpt_v3<T> dx, T a,
   return false;
 }
 
-/* lpt_wall_facet_intersect, x0g in global coordinates */
+/* Parameter box of the patch with quadtree code cd at depth dep, by the
+   same halvings as the subdivision (patch_box in lpt_wall_geometry.f90) */
+template<typename T>
+LPT_DEV void lpt_patch_box(int dep, int cd, T box[4]) {
+  box[0] = -1; box[1] = 1; box[2] = -1; box[3] = 1;
+  for (int l = 1; l <= dep; l++) {
+    const int k = (cd >> (2 * (dep - l))) & 3;
+    const T sm = (T) 0.5 * (box[0] + box[1]);
+    const T tm = (T) 0.5 * (box[2] + box[3]);
+    if (k == 0 || k == 2) box[1] = sm; else box[0] = sm;
+    if (k < 2) box[3] = tm; else box[2] = tm;
+  }
+}
+
+/* lpt_wall_facet_intersect, x0g in global coordinates. With have_hint, a
+   Newton solve on a patch containing (sh, th) starts there (broad-phase
+   hint, see LPT_WALL_BROAD_HINT); otherwise at (sg, tg) on the whole facet
+   with have_guess, else at the patch centre. */
 template<typename T>
 LPT_DEV void lpt_facet_intersect(const lpt_wall_geom<T> &g, int f,
                                  lpt_v3<T> x0g, lpt_v3<T> dx, T a,
                                  T sg, T tg, bool have_guess, T &alpha,
                                  bool &found, lpt_v3<T> &nc, bool &is_rim,
-                                 T tie, lpt_wall_cnt &cnt) {
+                                 T tie, lpt_wall_cnt &cnt,
+                                 bool have_hint = false, T sh = 0,
+                                 T th = 0) {
   const T eps = lpt_eps<T>();
   const T pi = (T) 3.14159265358979323846;
   const T *rec = fr_of(g, f);
@@ -817,6 +877,7 @@ LPT_DEV void lpt_facet_intersect(const lpt_wall_geom<T> &g, int f,
     const int dep = depth[top];
     const int cd = code[top];
     top--;
+    cnt.nw[LPT_NW_PATCHES] += 1u;
 
     lpt_v3<T> c, axis;
     T r, theta, slab[2];
@@ -849,7 +910,13 @@ LPT_DEV void lpt_facet_intersect(const lpt_wall_geom<T> &g, int f,
     const T tm = (T) 0.5 * (box[2] + box[3]);
     if (graph || dep == LPT_PATCH_MAX_DEPTH) {
       T s0 = sm, t0 = tm;
-      if (dep == 0 && have_guess) {
+      bool hinted = false;
+      if (have_hint && sh >= box[0] && sh <= box[1] && th >= box[2] &&
+          th <= box[3]) {
+        s0 = sh;
+        t0 = th;
+        hinted = true;
+      } else if (dep == 0 && have_guess) {
         s0 = lpt_clamp(sg, (T) -1, (T) 1);
         t0 = lpt_clamp(tg, (T) -1, (T) 1);
       }
@@ -865,25 +932,27 @@ LPT_DEV void lpt_facet_intersect(const lpt_wall_geom<T> &g, int f,
       int iters;
       int status = lpt_newton(g, f, x0, dx, a, box, s0, t0, al0, false, s,
                               t, al, nrm, iters);
-      lpt_cnt_newton(cnt, status, iters);
+      lpt_cnt_newton(cnt, status, iters, hinted);
       if ((status == LPT_NEWTON_SINGULAR ||
            status == LPT_NEWTON_NOT_CONVERGED) && a > (T) 0 &&
           rec[LPT_FR_PLANAR] == (T) 0) {
         status = lpt_newton(g, f, x0, dx, a, box, s0, t0, al0, true, s, t,
                             al, nrm, iters);
-        lpt_cnt_newton(cnt, status, iters);
+        lpt_cnt_newton(cnt, status, iters, hinted);
       }
       bool valid = false;
       if (status == LPT_NEWTON_CONVERGED)
         valid = lpt_accept(s, t, al, nrm, dx, tol_st, tol_al, alpha, found,
                            nc);
+      if (valid) cnt.nw[LPT_NW_ACCEPT] += 1u;
       if (!valid && !graph && dep == LPT_PATCH_MAX_DEPTH) {
         status = lpt_newton(g, f, x0, dx, a, box, sm, tm, a_out, a > (T) 0,
                             s, t, al, nrm, iters);
-        lpt_cnt_newton(cnt, status, iters);
+        lpt_cnt_newton(cnt, status, iters, false);
         if (status == LPT_NEWTON_CONVERGED)
           valid = lpt_accept(s, t, al, nrm, dx, tol_st, tol_al, alpha,
                              found, nc);
+        if (valid) cnt.nw[LPT_NW_ACCEPT] += 1u;
         if (!valid) cnt.c[LPT_ST_UNRESOLVED] += 1;
       } else if (!valid) {
         if (status == LPT_NEWTON_CONVERGED ||
@@ -940,13 +1009,23 @@ LPT_DEV void lpt_st_from_rst(int facet, T r, T s, T t, T &sf, T &tf) {
   tf = lpt_clamp(tf, (T) -1, (T) 1);
 }
 
-/* lpt_wall_collide: el is 1-based; rst may be null */
+/* lpt_wall_collide: el is 1-based; rst may be null; hint is the broad-
+   phase patch hint (0: none), used for the first bounce */
 template<typename T>
 LPT_DEV int lpt_collide(const lpt_wall_geom<T> &g, int el, lpt_v3<T> p0,
                         lpt_v3<T> &p1, T a, T e_n,
                         lpt_v3<T> normals[LPT_WALL_MAX_BOUNCES],
                         const T *rst, lpt_wall_cnt &cnt,
-                        bool count_reach = true) {
+                        bool count_reach = true, int hint = 0) {
+  /* Hinted facet and the centre of the hinted leaf patch */
+  const int f_hint = hint >> 8;
+  T sh = 0, th = 0;
+  if (f_hint > 0) {
+    T hb[4];
+    lpt_patch_box(g.pc_depth, hint & 0xff, hb);
+    sh = (T) 0.5 * (hb[0] + hb[1]);
+    th = (T) 0.5 * (hb[2] + hb[3]);
+  }
   const T eps = lpt_eps<T>();
   int n_hits = 0;
   if (el < 1 || el > g.nelv) return 0;
@@ -979,7 +1058,8 @@ LPT_DEV int lpt_collide(const lpt_wall_geom<T> &g, int el, lpt_v3<T> p0,
       bool found, rim;
       lpt_v3<T> nc;
       lpt_facet_intersect(g, f, q0, dx, a, sg, tg, have_guess, al_c, found,
-                          nc, rim, a_tie, cnt);
+                          nc, rim, a_tie, cnt, bounce == 1 && f == f_hint,
+                          sh, th);
       if (found) {
         if (rim && !rim_best) found = al_c < alpha - a_tie;
         else if (!rim && rim_best) found = al_c < alpha + a_tie;
@@ -1030,7 +1110,8 @@ LPT_DEV int lpt_wall_collide_particle(
     T *u_laglag, T *v_laglag, T *w_laglag, T *acc_xlag, T *acc_ylag,
     T *acc_zlag, T *acc_xlaglag, T *acc_ylaglag, T *acc_zlaglag,
     T *u_old, T *v_old, T *w_old, T *acc_x, T *acc_y, T *acc_z,
-    int lag_len, T e_n, lpt_wall_cnt &cnt, bool count_reach = true) {
+    int lag_len, T e_n, lpt_wall_cnt &cnt, bool count_reach = true,
+    int hint = 0) {
   if (el_list[p] < 0) return 0;
   lpt_v3<T> p1 = mk3(x[p], y[p], z[p]);
   lpt_v3<T> normals[LPT_WALL_MAX_BOUNCES];
@@ -1038,7 +1119,7 @@ LPT_DEV int lpt_wall_collide_particle(
                                  mk3(x_old[p], y_old[p], z_old[p]), p1,
                                  (T) 0.5 * d[p], e_n, normals,
                                  rst != 0 ? rst + 3 * (size_t) p : (const T *) 0,
-                                 cnt, count_reach);
+                                 cnt, count_reach, hint);
   x[p] = p1.x;
   y[p] = p1.y;
   z[p] = p1.z;
@@ -1125,7 +1206,8 @@ LPT_DEV bool lpt_obb_reject_fast(const T *rec, lpt_v3<T> xc, lpt_v3<T> dx,
 template<typename T>
 LPT_DEV bool lpt_subpatch_reject(const lpt_wall_geom<T> &g, int f,
                                  const T *rec, lpt_v3<T> x0, lpt_v3<T> dx,
-                                 T a, T dl1) {
+                                 T a, T dl1, int &leaf) {
+  leaf = -1;
   const int dmax = g.pc_depth < LPT_PATCH_MAX_DEPTH ? g.pc_depth
     : LPT_PATCH_MAX_DEPTH;
   if (dmax < 1) return false;
@@ -1168,7 +1250,10 @@ LPT_DEV bool lpt_subpatch_reject(const lpt_wall_geom<T> &g, int f,
     const T rr = r + a + tol;
     if (dot3(q, q) > rr * rr) continue;
     /* Survives: a leaf keeps the facet, otherwise visit the children */
-    if (dep >= dmax) return false;
+    if (dep >= dmax) {
+      leaf = cd;
+      return false;
+    }
     for (int k = 3; k >= 0; k--)
       stack[++top] = ((dep + 1) << 16) | (4 * cd + k);
   }
@@ -1205,15 +1290,19 @@ LPT_DEV bool lpt_subpatch_reject(const lpt_wall_geom<T> &g, int f,
  *
  * Also flags the reach diagnostic exactly as lpt_collide does, which the
  * narrow phase then skips (count_reach = false), and obb, whether the path
- * met at least one facet box (diagnostic). Of g, only fr, el_ptr,
- * el_facets, el_radius, nelv, pc and pc_depth are read.
+ * met at least one facet box (diagnostic), and hint, the first leaf patch
+ * that could not be excluded as (facet << 8) | code (0 without the cache
+ * or with LPT_WALL_BROAD_HINT 0), the Newton guess of the narrow phase.
+ * Of g, only fr, el_ptr, el_facets, el_radius, nelv, pc and pc_depth are
+ * read.
  */
 template<typename T>
 LPT_DEV bool lpt_broad_phase(const lpt_wall_geom<T> &g, int el0,
                              lpt_v3<T> p0, lpt_v3<T> p1, T a,
-                             bool &reach, bool &obb) {
+                             bool &reach, bool &obb, int &hint) {
   reach = false;
   obb = false;
+  hint = 0;
   const int el = el0 + 1;
   if (el0 < 0 || el > g.nelv) return false;
   const int k0 = g.el_ptr[el - 1];
@@ -1246,7 +1335,9 @@ LPT_DEV bool lpt_broad_phase(const lpt_wall_geom<T> &g, int el0,
          then its patch descent on the same bounds */
       if (lpt_obb_miss(rec, xc, dx, a, (T) 64 * eps * L)) continue;
       obb = true;
-      if (lpt_subpatch_reject(g, f, rec, x0, dx, a, dl1)) continue;
+      int leaf;
+      if (lpt_subpatch_reject(g, f, rec, x0, dx, a, dl1, leaf)) continue;
+      if (LPT_WALL_BROAD_HINT && leaf >= 0) hint = (f << 8) | leaf;
     }
     obb = true;
     return true;
@@ -1260,7 +1351,8 @@ LPT_DEV bool lpt_broad_phase(const lpt_wall_geom<T> &g, int el0,
                              lpt_v3<T> p0, lpt_v3<T> p1, T a,
                              bool &reach) {
   bool obb;
-  return lpt_broad_phase(g, el0, p0, p1, a, reach, obb);
+  int hint;
+  return lpt_broad_phase(g, el0, p0, p1, a, reach, obb, hint);
 }
 
 #endif /* __LPT_WALL_INTERSECT_H__ */

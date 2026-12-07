@@ -124,7 +124,7 @@ extern "C" {
           (real *) pc, *pc_depth, *nelv, (int *) el_list,
           (real *) x_old, (real *) y_old, (real *) z_old,
           (real *) x, (real *) y, (real *) z, (real *) d,
-          *n, (int *) ids, (unsigned int *) stats);
+          *n, (int *) ids, (int *) ids + *n, (unsigned int *) stats);
     CUDA_CHECK(cudaGetLastError());
     if (lpt_prof_on) CUDA_CHECK(cudaEventRecord(lpt_prof_ev[1], strm));
 
@@ -162,7 +162,8 @@ extern "C" {
           (real *) acc_xlaglag, (real *) acc_ylaglag, (real *) acc_zlaglag,
           (real *) u_old, (real *) v_old, (real *) w_old,
           (real *) acc_x, (real *) acc_y, (real *) acc_z,
-          *lag_len, *e_n, (int *) ids, (unsigned int *) stats);
+          *lag_len, *e_n, (int *) ids, (int *) ids + *n,
+          (unsigned int *) stats);
     CUDA_CHECK(cudaGetLastError());
     if (lpt_prof_on) {
       CUDA_CHECK(cudaEventRecord(lpt_prof_ev[2], strm));
