@@ -270,6 +270,7 @@ __global__ void lpt_wall_collide_kernel(
     lpt_wall_cnt cnt;
     for (int i = 0; i < LPT_NSTATS; i++) cnt.c[i] = 0;
 
+    const unsigned long long t0 = lpt_timer_ns();
     const int nh =
       lpt_wall_collide_particle<T>(g, p, el_list, rst, x_old, y_old, z_old,
                                    x, y, z, d, u, v, w, u_lag, v_lag, w_lag,
@@ -295,6 +296,21 @@ __global__ void lpt_wall_collide_kernel(
     }
     atomicMax(&stats[LPT_ST_PATCH_MAX], cnt.nw[LPT_NW_PATCHES]);
     if (cnt.pushed > 0u) atomicAdd(&stats[LPT_ST_PUSHED], cnt.pushed);
+
+    /* Per-particle time (ns), with the work of the slowest particle */
+    const unsigned long long dt = lpt_timer_ns() - t0;
+    const unsigned int dt32 =
+      (unsigned int) (dt < 0xffffffffull ? dt : 0xffffffffull);
+    const unsigned int np = cnt.nw[LPT_NW_PATCHES] < 0xffffu ?
+      cnt.nw[LPT_NW_PATCHES] : 0xffffu;
+    const unsigned int it = cnt.nw[LPT_NW_ITERS] < 0xffffu ?
+      cnt.nw[LPT_NW_ITERS] : 0xffffu;
+    atomicAdd(&stats[LPT_ST_T_SUM], dt32);
+    atomicMax((unsigned long long *) &stats[LPT_ST_T_MAX],
+              ((unsigned long long) dt32 << 32) |
+              ((unsigned long long) np << 16) | it);
+    atomicAdd(&stats[LPT_ST_T_PUSH_SUM], cnt.t_push);
+    atomicMax(&stats[LPT_ST_T_PUSH_MAX], cnt.t_push);
   }
 }
 

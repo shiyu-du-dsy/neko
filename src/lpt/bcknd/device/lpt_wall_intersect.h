@@ -132,6 +132,16 @@
 /* Particles pushed out of the wall at the start of the step
    (lpt_push_out, CUDA counter) */
 #define LPT_ST_PUSHED (LPT_ST_PATCH_MAX + 1)
+/* Per-particle narrow-phase timers (CUDA profiler, ns): sum over the
+   particles; the slowest particle as one 64-bit word at an even slot
+   (time << 32 | patches << 16 | Newton iterations), so the work of the
+   slowest particle is recorded with its time; push-out time sum and max */
+#define LPT_ST_T_SUM (LPT_ST_PUSHED + 1)
+#define LPT_ST_T_MAX 24
+static_assert(LPT_ST_T_MAX == LPT_ST_T_SUM + 1 && LPT_ST_T_MAX % 2 == 0,
+              "LPT_ST_T_MAX must follow LPT_ST_T_SUM at an even slot");
+#define LPT_ST_T_PUSH_SUM (LPT_ST_T_MAX + 2)
+#define LPT_ST_T_PUSH_MAX (LPT_ST_T_PUSH_SUM + 1)
 /* Broad-phase patch hint for the narrow-phase Newton guess (CUDA): the
    first leaf patch of the cache that the broad phase could not exclude,
    encoded as (facet << 8) | quadtree code at the cache depth, 0 if none.
@@ -212,7 +222,19 @@ struct lpt_wall_cnt {
   unsigned int c[LPT_NSTATS];
   unsigned int nw[LPT_NNW] = {};
   unsigned int pushed = 0u;
+  unsigned int t_push = 0u;
 };
+
+/* Device clock in ns (0 where not available) */
+LPT_DEV unsigned long long lpt_timer_ns() {
+#if defined(__CUDACC__)
+  unsigned long long t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  return t;
+#else
+  return 0ull;
+#endif
+}
 
 /* Count one surface Newton solve; hinted: started from the broad-phase
    hint */
@@ -1020,8 +1042,12 @@ LPT_DEV void lpt_st_from_rst(int facet, T r, T s, T t, T &sf, T &tf) {
  * swept-sphere search, whose contacts start at the step parameter 0; it
  * would stay in the wall. Such an overlap is left by a contact the search
  * missed or by a restored state. The closest point X of each candidate
- * facet whose bounding sphere is within a of p0 is found (5 x 5 seed
- * grid, then Gauss-Newton on (s, t), clamped to the facet); it is accepted
+ * facet whose bounding sphere (and, with the cache, one of whose
+ * subpatch bounds, lpt_subpatch_reject with dx = 0) is within a of p0 is
+ * found (Gauss-Newton on (s, t), clamped to the facet, from the centre of
+ * every surviving leaf patch, or from the best point of a 5 x 5 grid
+ * without the cache or with more than LPT_PUSH_MAX_SEEDS leaves); it is
+ * accepted
  * when p0 - X is along the facet normal n there (a true foot point, also
  * on an edge shared with a neighbour). With the signed distance
  * sd = (p0 - X) . n (outward normal, sd = -a at contact), the deepest
@@ -1030,6 +1056,14 @@ LPT_DEV void lpt_st_from_rst(int facet, T r, T s, T t, T &sf, T &tf) {
  * search then runs from there, so a particle moving into the wall bounces
  * at once. Returns whether p0 was moved.
  */
+#define LPT_PUSH_MAX_SEEDS 8
+
+template<typename T, int NCOLLECT = 0>
+LPT_DEV bool lpt_subpatch_reject(const lpt_wall_geom<T> &g, int f,
+                                 const T *rec, lpt_v3<T> x0, lpt_v3<T> dx,
+                                 T a, T dl1, int &leaf,
+                                 int *leaves = nullptr);
+
 template<typename T>
 LPT_DEV bool lpt_push_out(const lpt_wall_geom<T> &g, int el, lpt_v3<T> &p0,
                           T a) {
@@ -1044,46 +1078,77 @@ LPT_DEV bool lpt_push_out(const lpt_wall_geom<T> &g, int el, lpt_v3<T> &p0,
     const lpt_v3<T> x0 = p0 - org;
     if (nrm3(x0 - fr3(g, f, LPT_FR_CENTER)) > rec[LPT_FR_RADIUS] + a)
       continue;
-    lpt_v3<T> x, xs, xt, n, ns, nt;
-    /* Seed */
-    T s = 0, t = 0, dmin = lpt_huge<T>();
-    for (int j = 0; j < 5; j++) {
-      for (int i = 0; i < 5; i++) {
-        const T si = (T) -1 + (T) 0.5 * i, tj = (T) -1 + (T) 0.5 * j;
-        lpt_eval1(g, f, si, tj, x, xs, xt);
-        const T dd = nrm3(x - x0);
-        if (dd < dmin) { dmin = dd; s = si; t = tj; }
+    /* With the cache: the subpatch bounds of a resting particle (dx = 0).
+       A foot point X closer than a lies in a leaf patch whose bounds the
+       sphere of radius a around p0 reaches, so a facet without such a leaf
+       has no overlap to repair. The surviving leaves (at most
+       LPT_PUSH_MAX_SEEDS, else nleaf = -1) seed the closest-point search
+       at their centres; without the cache, or with more leaves, a 5 x 5
+       grid over the facet gives the one seed. */
+    int leaves[LPT_PUSH_MAX_SEEDS];
+    int nleaf = -1;
+    if (g.pc) {
+      int leaf;
+      if (lpt_subpatch_reject<T, LPT_PUSH_MAX_SEEDS>(
+              g, f, rec, x0, mk3((T) 0, (T) 0, (T) 0), a, (T) 0, leaf,
+              leaves))
+        continue;
+      nleaf = leaf;
+    }
+    const int dleaf = g.pc_depth < LPT_PATCH_MAX_DEPTH ? g.pc_depth
+      : LPT_PATCH_MAX_DEPTH;
+    const int nseed = nleaf > 0 ? nleaf : 1;
+    for (int is = 0; is < nseed; is++) {
+      lpt_v3<T> x, xs, xt, n, ns, nt;
+      T s = 0, t = 0;
+      if (nleaf > 0) {
+        /* Centre of the surviving leaf */
+        T box[4];
+        lpt_patch_box(dleaf, leaves[is], box);
+        s = (T) 0.5 * (box[0] + box[1]);
+        t = (T) 0.5 * (box[2] + box[3]);
+      } else {
+        /* Seed grid */
+        T dmin = lpt_huge<T>();
+        for (int j = 0; j < 5; j++) {
+          for (int i = 0; i < 5; i++) {
+            const T si = (T) -1 + (T) 0.5 * i, tj = (T) -1 + (T) 0.5 * j;
+            lpt_eval1(g, f, si, tj, x, xs, xt);
+            const T dd = nrm3(x - x0);
+            if (dd < dmin) { dmin = dd; s = si; t = tj; }
+          }
+        }
       }
-    }
-    /* Gauss-Newton on |X(s, t) - x0|^2, clamped to the facet */
-    for (int it = 0; it < 12; it++) {
-      lpt_eval1(g, f, s, t, x, xs, xt);
-      const lpt_v3<T> fv = x - x0;
-      const T a11 = dot3(xs, xs), a12 = dot3(xs, xt), a22 = dot3(xt, xt);
-      const T b1 = -dot3(xs, fv), b2 = -dot3(xt, fv);
-      const T det = a11 * a22 - a12 * a12;
-      if (!(det > eps * a11 * a22)) break;
-      const T ds = (b1 * a22 - b2 * a12) / det;
-      const T dt = (a11 * b2 - a12 * b1) / det;
-      const T sn = lpt_clamp(s + ds, (T) -1, (T) 1);
-      const T tn = lpt_clamp(t + dt, (T) -1, (T) 1);
-      const T step = fabs(sn - s) + fabs(tn - t);
-      s = sn;
-      t = tn;
-      if (step <= (T) 1.0e3 * eps) break;
-    }
-    if (!lpt_frame(g, f, s, t, x, xs, xt, n, false, ns, nt)) continue;
-    const lpt_v3<T> r = x0 - x;
-    const T sd = dot3(r, n);
-    if (!(fabs(sd) < a)) continue;
-    /* Foot point: p0 - X along the normal */
-    const lpt_v3<T> rt = r - sd * n;
-    if (nrm3(rt) > (T) 1.0e-3 * a) continue;
-    const T tol = (T) 16 * eps * rec[LPT_FR_SCALE];
-    const T depth = sd + a;
-    if (depth > (T) 4 * tol && depth > best) {
-      best = depth;
-      pnew = x - (a + tol) * n + org;
+      /* Gauss-Newton on |X(s, t) - x0|^2, clamped to the facet */
+      for (int it = 0; it < 12; it++) {
+        lpt_eval1(g, f, s, t, x, xs, xt);
+        const lpt_v3<T> fv = x - x0;
+        const T a11 = dot3(xs, xs), a12 = dot3(xs, xt), a22 = dot3(xt, xt);
+        const T b1 = -dot3(xs, fv), b2 = -dot3(xt, fv);
+        const T det = a11 * a22 - a12 * a12;
+        if (!(det > eps * a11 * a22)) break;
+        const T ds = (b1 * a22 - b2 * a12) / det;
+        const T dt = (a11 * b2 - a12 * b1) / det;
+        const T sn = lpt_clamp(s + ds, (T) -1, (T) 1);
+        const T tn = lpt_clamp(t + dt, (T) -1, (T) 1);
+        const T step = fabs(sn - s) + fabs(tn - t);
+        s = sn;
+        t = tn;
+        if (step <= (T) 1.0e3 * eps) break;
+      }
+      if (!lpt_frame(g, f, s, t, x, xs, xt, n, false, ns, nt)) continue;
+      const lpt_v3<T> r = x0 - x;
+      const T sd = dot3(r, n);
+      if (!(fabs(sd) < a)) continue;
+      /* Foot point: p0 - X along the normal */
+      const lpt_v3<T> rt = r - sd * n;
+      if (nrm3(rt) > (T) 1.0e-3 * a) continue;
+      const T tol = (T) 16 * eps * rec[LPT_FR_SCALE];
+      const T depth = sd + a;
+      if (depth > (T) 4 * tol && depth > best) {
+        best = depth;
+        pnew = x - (a + tol) * n + org;
+      }
     }
   }
   if (best > (T) 0) {
@@ -1119,7 +1184,9 @@ LPT_DEV int lpt_collide(const lpt_wall_geom<T> &g, int el, lpt_v3<T> p0,
 
   lpt_v3<T> q0 = p0, q1 = p1;
   /* Repair a start position that overlaps the wall */
+  const unsigned long long tp0 = lpt_timer_ns();
   if (lpt_push_out(g, el, q0, a)) cnt.pushed += 1u;
+  cnt.t_push += (unsigned int) (lpt_timer_ns() - tp0);
   for (int bounce = 1; bounce <= LPT_WALL_MAX_BOUNCES + 1; bounce++) {
     const lpt_v3<T> dx = q1 - q0;
     if (!(nrm3(dx) > (T) 0)) break;
@@ -1289,11 +1356,12 @@ LPT_DEV bool lpt_obb_reject_fast(const T *rec, lpt_v3<T> xc, lpt_v3<T> dx,
  * computed. tol covers the round-off of the projections and of the
  * closest-point parameter, as in lpt_broad_phase.
  */
-template<typename T>
+template<typename T, int NCOLLECT>
 LPT_DEV bool lpt_subpatch_reject(const lpt_wall_geom<T> &g, int f,
                                  const T *rec, lpt_v3<T> x0, lpt_v3<T> dx,
-                                 T a, T dl1, int &leaf) {
+                                 T a, T dl1, int &leaf, int *leaves) {
   leaf = -1;
+  int nkeep = 0;
   const int dmax = g.pc_depth < LPT_PATCH_MAX_DEPTH ? g.pc_depth
     : LPT_PATCH_MAX_DEPTH;
   if (dmax < 1) return false;
@@ -1331,19 +1399,31 @@ LPT_DEV bool lpt_subpatch_reject(const lpt_wall_geom<T> &g, int f,
     const T h1 = h0 + dot3(dx, ax);
     if (lpt_max(h0, h1) + a + tol < slab0) continue;
     /* Bounding sphere */
-    const T t = lpt_clamp(-dot3(xc, dx) / dd, (T) 0, (T) 1);
+    const T t = dd > (T) 0 ?
+      lpt_clamp(-dot3(xc, dx) / dd, (T) 0, (T) 1) : (T) 0;
     const lpt_v3<T> q = xc + t * dx;
     const T rr = r + a + tol;
     if (dot3(q, q) > rr * rr) continue;
     /* Survives: a leaf keeps the facet, otherwise visit the children */
     if (dep >= dmax) {
-      leaf = cd;
-      return false;
+      if (NCOLLECT == 0) {
+        leaf = cd;
+        return false;
+      }
+      /* Collect: leaf is the number of surviving leaves, -1 beyond
+         NCOLLECT (the facet is kept) */
+      if (nkeep == NCOLLECT) {
+        leaf = -1;
+        return false;
+      }
+      leaves[nkeep++] = cd;
+      leaf = nkeep;
+      continue;
     }
     for (int k = 3; k >= 0; k--)
       stack[++top] = ((dep + 1) << 16) | (4 * cd + k);
   }
-  return true;
+  return NCOLLECT == 0 || nkeep == 0;
 }
 
 /*

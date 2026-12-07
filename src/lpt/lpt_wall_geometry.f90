@@ -117,7 +117,7 @@ module lpt_wall_geometry
   !! narrow-phase work counters (LPT_WALL_NNW, LPT_NW_* in
   !! lpt_wall_intersect.h) and the largest patch count of one particle.
   integer, public, parameter :: LPT_WALL_NNW = 14
-  integer, public, parameter :: LPT_WALL_NSTATS = 7 + LPT_WALL_NNW + 2
+  integer, public, parameter :: LPT_WALL_NSTATS = 7 + LPT_WALL_NNW + 7
   !> Largest lx supported by the device kernels.
   integer, public, parameter :: LPT_WALL_MAX_LX_DEVICE = 16
   !> Number of reals in a cached subpatch bound: bounding-sphere centre (3,
@@ -158,6 +158,15 @@ module lpt_wall_geometry
      integer :: last_pushed = 0
      !> Particles pushed out of the wall, accumulated over the run (CUDA).
      integer(kind=i8) :: n_pushed = 0_i8
+     !> Narrow-phase time per particle (last launch, CUDA profiler, ns):
+     !! sum over the particles, slowest particle with its patches visited
+     !! and Newton iterations, push-out time sum and max.
+     integer :: last_t_sum = 0
+     integer :: last_t_max = 0
+     integer :: last_t_max_patches = 0
+     integer :: last_t_max_iters = 0
+     integer :: last_t_push_sum = 0
+     integer :: last_t_push_max = 0
   end type lpt_wall_stats_t
 
   !> High-order wall facets near the local mesh partition, including copies
@@ -2107,6 +2116,15 @@ contains
     this%stats%last_nw = this%dev_stats(8:7 + LPT_WALL_NNW)
     this%stats%last_patch_max = this%dev_stats(8 + LPT_WALL_NNW)
     this%stats%last_pushed = this%dev_stats(9 + LPT_WALL_NNW)
+    ! C slots 23..27: time sum, slowest particle (64-bit word at the even
+    ! slot 24: low word patches << 16 | iterations, high word time), push-out
+    ! time sum and max
+    this%stats%last_t_sum = this%dev_stats(24)
+    this%stats%last_t_max = this%dev_stats(26)
+    this%stats%last_t_max_patches = ishft(this%dev_stats(25), -16)
+    this%stats%last_t_max_iters = iand(this%dev_stats(25), 65535)
+    this%stats%last_t_push_sum = this%dev_stats(27)
+    this%stats%last_t_push_max = this%dev_stats(28)
     if (all(this%dev_stats .eq. 0)) return
     this%stats%n_unresolved = this%stats%n_unresolved + &
          int(this%dev_stats(1), i8)

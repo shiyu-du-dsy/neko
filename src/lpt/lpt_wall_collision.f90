@@ -306,6 +306,26 @@ contains
                     wall_geom%stats%last_pushed, ", total ", &
                     wall_geom%stats%n_pushed
                call neko_log%message(log_buf)
+               associate(st => wall_geom%stats)
+                 write(log_buf, '(A,F9.3,A,F9.3,A,I0)') &
+                      "LPT wall particle time [ms]: max ", &
+                      1.0e-6_rp * real(st%last_t_max, rp), ", mean ", &
+                      1.0e-6_rp * real(st%last_t_sum, rp) / &
+                      real(max(st%last_kept, 1), rp), ", particles ", &
+                      st%last_kept
+                 call neko_log%message(log_buf)
+                 write(log_buf, '(A,I0,A,I0)') &
+                      "LPT wall slowest particle: patches ", &
+                      st%last_t_max_patches, ", Newton iters ", &
+                      st%last_t_max_iters
+                 call neko_log%message(log_buf)
+                 write(log_buf, '(A,F9.3,A,F9.3)') &
+                      "LPT wall push-out time [ms]: max ", &
+                      1.0e-6_rp * real(st%last_t_push_max, rp), &
+                      ", mean ", 1.0e-6_rp * real(st%last_t_push_sum, rp) / &
+                      real(max(st%last_kept, 1), rp)
+                 call neko_log%message(log_buf)
+               end associate
              end associate
           end if
        end if
