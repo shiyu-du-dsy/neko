@@ -56,7 +56,7 @@ void metal_lpt_wall_collide(void *xf, void *fr, void *fi, void *zg,
                             int *lx, int *nelv, void *el_list, void *rst,
                             void *x_old, void *y_old, void *z_old,
                             void *x, void *y, void *z, void *d,
-                            void *hits, void *normals, void *stats,
+                            void *hits, void *normals,
                             int *n, float *e_n, int *has_rst, void *pc,
                             int *pc_depth, void *strm) {
   if (*n < 1) return;
@@ -95,14 +95,13 @@ void metal_lpt_wall_collide(void *xf, void *fr, void *fi, void *zg,
       [enc setBuffer:(__bridge id<MTLBuffer>) d offset:0 atIndex:15];
       [enc setBuffer:(__bridge id<MTLBuffer>) hits offset:0 atIndex:16];
       [enc setBuffer:(__bridge id<MTLBuffer>) normals offset:0 atIndex:17];
-      [enc setBuffer:(__bridge id<MTLBuffer>) stats offset:0 atIndex:18];
-      [enc setBytes:&lx_r length:sizeof(int) atIndex:19];
-      [enc setBytes:&nelv_r length:sizeof(int) atIndex:20];
-      [enc setBytes:&n_r length:sizeof(int) atIndex:21];
-      [enc setBytes:&e_n_r length:sizeof(float) atIndex:22];
-      [enc setBytes:&has_rst_r length:sizeof(int) atIndex:23];
-      [enc setBuffer:(__bridge id<MTLBuffer>) pc offset:0 atIndex:24];
-      [enc setBytes:&pc_depth_r length:sizeof(int) atIndex:25];
+      [enc setBytes:&lx_r length:sizeof(int) atIndex:18];
+      [enc setBytes:&nelv_r length:sizeof(int) atIndex:19];
+      [enc setBytes:&n_r length:sizeof(int) atIndex:20];
+      [enc setBytes:&e_n_r length:sizeof(float) atIndex:21];
+      [enc setBytes:&has_rst_r length:sizeof(int) atIndex:22];
+      [enc setBuffer:(__bridge id<MTLBuffer>) pc offset:0 atIndex:23];
+      [enc setBytes:&pc_depth_r length:sizeof(int) atIndex:24];
     }, (NSUInteger) n_r);
 }
 

@@ -58,7 +58,7 @@ module lpt_wall_collision_device
           z_old, x, y, z, d, u, v, w, u_lag, v_lag, w_lag, u_laglag, &
           v_laglag, w_laglag, acc_xlag, acc_ylag, acc_zlag, acc_xlaglag, &
           acc_ylaglag, acc_zlaglag, u_old, v_old, w_old, acc_x, acc_y, &
-          acc_z, lag_len, e_n, n, ids, stats, strm) &
+          acc_z, lag_len, e_n, n, ids, ncand, strm) &
           bind(c, name = 'hip_lpt_wall_collide')
        use, intrinsic :: iso_c_binding
        import :: c_rp
@@ -70,7 +70,7 @@ module lpt_wall_collision_device
        type(c_ptr), value :: w_laglag, acc_xlag, acc_ylag, acc_zlag
        type(c_ptr), value :: acc_xlaglag, acc_ylaglag, acc_zlaglag
        type(c_ptr), value :: u_old, v_old, w_old, acc_x, acc_y, acc_z
-       type(c_ptr), value :: ids, stats, strm
+       type(c_ptr), value :: ids, ncand, strm
        integer(c_int) :: pc_depth, lx, nelv, lag_len, n
        real(kind=c_rp) :: e_n
      end subroutine hip_lpt_wall_collide
@@ -83,7 +83,7 @@ module lpt_wall_collision_device
           z_old, x, y, z, d, u, v, w, u_lag, v_lag, w_lag, u_laglag, &
           v_laglag, w_laglag, acc_xlag, acc_ylag, acc_zlag, acc_xlaglag, &
           acc_ylaglag, acc_zlaglag, u_old, v_old, w_old, acc_x, acc_y, &
-          acc_z, lag_len, e_n, n, ids, stats, strm) &
+          acc_z, lag_len, e_n, n, ids, ncand, strm) &
           bind(c, name = 'cuda_lpt_wall_collide')
        use, intrinsic :: iso_c_binding
        import :: c_rp
@@ -95,7 +95,7 @@ module lpt_wall_collision_device
        type(c_ptr), value :: w_laglag, acc_xlag, acc_ylag, acc_zlag
        type(c_ptr), value :: acc_xlaglag, acc_ylaglag, acc_zlaglag
        type(c_ptr), value :: u_old, v_old, w_old, acc_x, acc_y, acc_z
-       type(c_ptr), value :: ids, stats, strm
+       type(c_ptr), value :: ids, ncand, strm
        integer(c_int) :: pc_depth, lx, nelv, lag_len, n
        real(kind=c_rp) :: e_n
      end subroutine cuda_lpt_wall_collide
@@ -105,14 +105,14 @@ module lpt_wall_collision_device
      !> OPENCL entry point of the collision search.
      subroutine opencl_lpt_wall_collide(xf, fr, fi, zg, el_ptr, el_facets, &
           el_radius, lx, nelv, el_list, rst, x_old, y_old, z_old, x, y, z, &
-          d, hits, normals, stats, n, e_n, has_rst, pc, pc_depth, strm) &
+          d, hits, normals, n, e_n, has_rst, pc, pc_depth, strm) &
           bind(c, name = 'opencl_lpt_wall_collide')
        use, intrinsic :: iso_c_binding
        import :: c_rp
        implicit none
        type(c_ptr), value :: xf, fr, fi, zg, el_ptr, el_facets, el_radius
        type(c_ptr), value :: el_list, rst, x_old, y_old, z_old, x, y, z, d
-       type(c_ptr), value :: hits, normals, stats, pc, strm
+       type(c_ptr), value :: hits, normals, pc, strm
        integer(c_int) :: lx, nelv, n, has_rst, pc_depth
        real(kind=c_rp) :: e_n
      end subroutine opencl_lpt_wall_collide
@@ -140,14 +140,14 @@ module lpt_wall_collision_device
      !> METAL entry point of the collision search.
      subroutine metal_lpt_wall_collide(xf, fr, fi, zg, el_ptr, el_facets, &
           el_radius, lx, nelv, el_list, rst, x_old, y_old, z_old, x, y, z, &
-          d, hits, normals, stats, n, e_n, has_rst, pc, pc_depth, strm) &
+          d, hits, normals, n, e_n, has_rst, pc, pc_depth, strm) &
           bind(c, name = 'metal_lpt_wall_collide')
        use, intrinsic :: iso_c_binding
        import :: c_rp
        implicit none
        type(c_ptr), value :: xf, fr, fi, zg, el_ptr, el_facets, el_radius
        type(c_ptr), value :: el_list, rst, x_old, y_old, z_old, x, y, z, d
-       type(c_ptr), value :: hits, normals, stats, pc, strm
+       type(c_ptr), value :: hits, normals, pc, strm
        integer(c_int) :: lx, nelv, n, has_rst, pc_depth
        real(kind=c_rp) :: e_n
      end subroutine metal_lpt_wall_collide
@@ -273,7 +273,7 @@ contains
          w_lag%x_d, u_laglag%x_d, v_laglag%x_d, w_laglag%x_d, acc_xlag%x_d, &
          acc_ylag%x_d, acc_zlag%x_d, acc_xlaglag%x_d, acc_ylaglag%x_d, &
          acc_zlaglag%x_d, u_old%x_d, v_old%x_d, w_old%x_d, acc_x%x_d, &
-         acc_y%x_d, acc_z%x_d, lag_len_, e_n_, n_, g%cand_d, g%stats_d, &
+         acc_y%x_d, acc_z%x_d, lag_len_, e_n_, n_, g%cand_d, g%ncand_d, &
          strm_)
 #elif HAVE_CUDA
     call g%reserve_candidates(n)
@@ -284,14 +284,14 @@ contains
          w_lag%x_d, u_laglag%x_d, v_laglag%x_d, w_laglag%x_d, acc_xlag%x_d, &
          acc_ylag%x_d, acc_zlag%x_d, acc_xlaglag%x_d, acc_ylaglag%x_d, &
          acc_zlaglag%x_d, u_old%x_d, v_old%x_d, w_old%x_d, acc_x%x_d, &
-         acc_y%x_d, acc_z%x_d, lag_len_, e_n_, n_, g%cand_d, g%stats_d, &
+         acc_y%x_d, acc_z%x_d, lag_len_, e_n_, n_, g%cand_d, g%ncand_d, &
          strm_)
 #elif HAVE_OPENCL
     call g%reserve_scratch(n)
     call opencl_lpt_wall_collide(g%xf_d, g%fr_d, g%fi_d, g%zg_d, &
          g%el_ptr_d, g%el_facets_d, g%el_radius_d, lx_, nelv_, el_list_d, &
          rst_d, x_old%x_d, y_old%x_d, z_old%x_d, x%x_d, y%x_d, z%x_d, &
-         d%x_d, g%hits_d, g%normals_d, g%stats_d, n_, e_n_, has_rst_, &
+         d%x_d, g%hits_d, g%normals_d, n_, e_n_, has_rst_, &
          g%pc_d, pc_depth_, strm_)
     call opencl_lpt_wall_reflect(g%hits_d, g%normals_d, u%x_d, v%x_d, &
          w%x_d, u_old%x_d, v_old%x_d, w_old%x_d, acc_x%x_d, acc_y%x_d, &
@@ -304,7 +304,7 @@ contains
     call metal_lpt_wall_collide(g%xf_d, g%fr_d, g%fi_d, g%zg_d, &
          g%el_ptr_d, g%el_facets_d, g%el_radius_d, lx_, nelv_, el_list_d, &
          rst_d, x_old%x_d, y_old%x_d, z_old%x_d, x%x_d, y%x_d, z%x_d, &
-         d%x_d, g%hits_d, g%normals_d, g%stats_d, n_, e_n_, has_rst_, &
+         d%x_d, g%hits_d, g%normals_d, n_, e_n_, has_rst_, &
          g%pc_d, pc_depth_, strm_)
     call metal_lpt_wall_reflect(g%hits_d, g%normals_d, u%x_d, v%x_d, &
          w%x_d, u_old%x_d, v_old%x_d, w_old%x_d, acc_x%x_d, acc_y%x_d, &
@@ -315,7 +315,6 @@ contains
 #else
     call neko_error('No device backend configured')
 #endif
-    call g%gather_stats()
   end subroutine lpt_wall_collide_device
 
 end module lpt_wall_collision_device

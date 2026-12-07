@@ -37,9 +37,8 @@ submodule (lpt) lpt_wall_collision
   use lpt_wall_collision_device, only : lpt_wall_collide_device
   use lpt_wall_geometry, only : LPT_WALL_RESTITUTION
   use device, only : HOST_TO_DEVICE, device_map, device_memcpy, &
-       device_deassociate, device_free
+       device_deassociate, device_free, device_sync
   use, intrinsic :: iso_c_binding, only : c_ptr, C_NULL_PTR, c_associated
-  use utils, only : neko_warning
   implicit none
 
 contains
@@ -127,9 +126,8 @@ contains
       ! what they read: the periodic wrap copies the coordinates for the
       ! host point location, migration packs from the device data, and
       ! output and checkpointing synchronise all particle vectors. The
-      ! blocking read of the collision counters in gather_stats (same
-      ! queue) orders the launch before the diagnostics and before the
-      ! staging buffers below are released.
+      ! launch is asynchronous; the staging path below waits for the device
+      ! before its buffers are released.
 
       ! LPT device location pipeline: the start-of-step locations are
       ! device-resident (read-only for the collision kernel), no staging.
@@ -141,7 +139,6 @@ contains
                  acc_xlag, acc_ylag, acc_zlag, acc_xlaglag, acc_ylaglag, &
                  acc_zlaglag, u_old, v_old, w_old, acc_x, acc_y, acc_z, &
                  LPT_WALL_RESTITUTION, lag_len, n)
-            call lpt_report_wall_diagnostics(this%wall_geom)
             return
          end if
       end if
@@ -174,8 +171,8 @@ contains
               acc_ylag, acc_zlag, acc_xlaglag, acc_ylaglag, acc_zlaglag, &
               u_old, v_old, w_old, acc_x, acc_y, acc_z, &
               LPT_WALL_RESTITUTION, lag_len, n)
-         call lpt_report_wall_diagnostics(this%wall_geom)
 
+         call device_sync()
          call rst_old%free()
       else
          call lpt_handle_elastic_wall_collisions_cpu(this%wall_geom, &
@@ -184,7 +181,6 @@ contains
               w_laglag, acc_xlag, acc_ylag, acc_zlag, acc_xlaglag, &
               acc_ylaglag, acc_zlaglag, u_old, v_old, w_old, acc_x, acc_y, &
               acc_z, lag_len, n)
-         call lpt_report_wall_diagnostics(this%wall_geom)
       end if
 
       if (c_associated(el_list_d)) then
@@ -196,25 +192,5 @@ contains
 
     end associate
   end subroutine lpt_handle_elastic_wall_collisions
-
-  !> Warn once per rank about each kind of degraded collision handling.
-  subroutine lpt_report_wall_diagnostics(wall_geom)
-    type(lpt_wall_geometry_t), intent(in) :: wall_geom
-    logical, save :: warned_unresolved = .false.
-    logical, save :: warned_reach = .false.
-
-    if (.not. warned_unresolved .and. &
-         wall_geom%stats%n_unresolved .gt. 0) then
-       warned_unresolved = .true.
-       call neko_warning("lpt wall collisions: an intersection search " // &
-            "could not be resolved at the finest patch level")
-    end if
-    if (.not. warned_reach .and. wall_geom%stats%n_reach_exceeded .gt. 0) then
-       warned_reach = .true.
-       call neko_warning("lpt wall collisions: a particle moved further " // &
-            "than its element size in one step; reduce the time step")
-    end if
-
-  end subroutine lpt_report_wall_diagnostics
 
 end submodule lpt_wall_collision

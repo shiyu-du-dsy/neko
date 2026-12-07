@@ -40,8 +40,8 @@
  * phases. The broad phase (one light thread per particle) applies the
  * element candidate list and oriented bounding box tests of the first
  * bounce (lpt_broad_phase) and appends the kept particle indices to a
- * persistent list with one atomic per warp; the counter is the
- * LPT_ST_NCAND entry of stats. The narrow phase runs the full collision
+ * persistent list with one atomic per warp; the fill level is the single
+ * counter ncand. The narrow phase runs the full collision
  * (lpt_wall_collide_particle, shared with the other device backends in
  * lpt_wall_intersect.h, a port of lpt_wall_geometry.f90) for the listed
  * particles only, reading the count on the device, so no host round trip
@@ -78,7 +78,7 @@ lpt_wall_broad_kernel(
     const T * __restrict__ d,
     const int n,
     int * __restrict__ ids,
-    unsigned int * __restrict__ stats) {
+    unsigned int * __restrict__ ncand) {
 
   lpt_wall_geom<T> g;
   g.xf = 0;
@@ -98,19 +98,16 @@ lpt_wall_broad_kernel(
        base += blockDim.x * gridDim.x) {
     const int p = base + threadIdx.x;
     bool keep = false;
-    bool reach = false;
     if (p < n)
       keep = lpt_broad_phase<T>(g, el_list[p],
                                 mk3(x_old[p], y_old[p], z_old[p]),
-                                mk3(x[p], y[p], z[p]), (T) 0.5 * d[p],
-                                reach);
-    if (reach) atomicAdd(&stats[LPT_ST_REACH], 1u);
+                                mk3(x[p], y[p], z[p]), (T) 0.5 * d[p]);
     const unsigned long long mask = __ballot(keep);
     if (mask != 0ull) {
       const int leader = __ffsll((unsigned long long) mask) - 1;
       unsigned int off = 0;
       if (lane == leader)
-        off = atomicAdd(&stats[LPT_ST_NCAND], (unsigned int) __popcll(mask));
+        off = atomicAdd(ncand, (unsigned int) __popcll(mask));
       off = __shfl(off, leader);
       if (keep)
         ids[off + __popcll(mask & ((1ull << lane) - 1ull))] = p;
@@ -165,7 +162,7 @@ __global__ void lpt_wall_collide_kernel(
     const int lag_len,
     const T e_n,
     const int * __restrict__ ids,
-    unsigned int * __restrict__ stats) {
+    unsigned int * __restrict__ ncand) {
 
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   const int str = blockDim.x * gridDim.x;
@@ -184,26 +181,15 @@ __global__ void lpt_wall_collide_kernel(
   g.nelv = nelv;
 
   /* Written by the broad phase earlier in the same stream */
-  const int m = (int) stats[LPT_ST_NCAND];
+  const int m = (int) *ncand;
   for (int j = idx; j < m; j += str) {
     const int p = ids[j];
-    lpt_wall_cnt cnt;
-    for (int i = 0; i < LPT_NSTATS; i++) cnt.c[i] = 0;
-
     lpt_wall_collide_particle<T>(g, p, el_list, rst, x_old, y_old, z_old,
                                  x, y, z, d, u, v, w, u_lag, v_lag, w_lag,
                                  u_laglag, v_laglag, w_laglag, acc_xlag,
                                  acc_ylag, acc_zlag, acc_xlaglag,
                                  acc_ylaglag, acc_zlaglag, u_old, v_old,
-                                 w_old, acc_x, acc_y, acc_z, lag_len, e_n,
-                                 cnt, false);
-
-    /* Only touch the global counters when something was counted (the
-       reach diagnostic is counted by the broad phase). */
-    for (int i = 0; i < LPT_NSTATS; i++) {
-      if (cnt.c[i] == 0) continue;
-      atomicAdd(&stats[i], cnt.c[i]);
-    }
+                                 w_old, acc_x, acc_y, acc_z, lag_len, e_n);
   }
 }
 

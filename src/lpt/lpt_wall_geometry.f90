@@ -72,7 +72,7 @@
 !! box; the candidate facets of each element are found with an obb_tree_t
 !! over the boxes of all facets.
 module lpt_wall_geometry
-  use num_types, only : rp, dp, i8
+  use num_types, only : rp, dp
   use math, only : NEKO_EPS
   use neko_config, only : NEKO_BCKND_CUDA
   use fast3d, only : fd_weights_full
@@ -87,7 +87,7 @@ module lpt_wall_geometry
   use mpi_f08, only : MPI_Allgather, MPI_Alltoall, MPI_Alltoallv, MPI_Wtime, &
        MPI_INTEGER
   use device, only : device_map, device_memcpy, device_unmap, &
-       device_alloc, device_free, HOST_TO_DEVICE, DEVICE_TO_HOST
+       device_alloc, device_free, device_sync, HOST_TO_DEVICE
   use, intrinsic :: iso_c_binding, only : c_ptr, C_NULL_PTR, c_associated, &
        c_size_t
   implicit none
@@ -108,11 +108,6 @@ module lpt_wall_geometry
   !> Number of reals in the packed per-facet device record, see to_device
   !! and lpt_wall_intersect.h.
   integer, public, parameter :: LPT_WALL_NFR = 72
-  !> Number of counters kept on the device (LPT_ST_* in
-  !! lpt_wall_intersect.h): patches left unresolved, particles exceeding
-  !! the reach, and (CUDA, HIP) the fill level of the compacted index list
-  !! of the broad phase.
-  integer, public, parameter :: LPT_WALL_NSTATS = 3
   !> Largest lx supported by the device kernels.
   integer, public, parameter :: LPT_WALL_MAX_LX_DEVICE = 16
   !> Number of reals in a cached subpatch bound: bounding-sphere centre (3,
@@ -123,14 +118,6 @@ module lpt_wall_geometry
   !> Newton solve outcomes.
   integer, parameter :: NEWTON_CONVERGED = 0, NEWTON_SINGULAR = 1, &
        NEWTON_NOT_CONVERGED = 2, NEWTON_OUTSIDE = 3
-
-  !> Counters of degraded collision handling, accumulated over the run.
-  type, public :: lpt_wall_stats_t
-     !> Patches left unresolved at the finest level.
-     integer(kind=i8) :: n_unresolved = 0_i8
-     !> Particles exceeding the supported per-step displacement.
-     integer(kind=i8) :: n_reach_exceeded = 0_i8
-  end type lpt_wall_stats_t
 
   !> High-order wall facets near the local mesh partition, including copies
   !! of wall facets owned by neighbouring ranks and periodic images, and
@@ -208,14 +195,10 @@ module lpt_wall_geometry
      real(kind=rp), allocatable :: pcache(:,:,:)
      !> Host wall time of building the cache (s).
      real(kind=rp) :: pc_time = 0.0_rp
-     !> Counters.
-     type(lpt_wall_stats_t) :: stats
      !> Packed per-facet data for the device kernels, (LPT_WALL_NFR, nf)
      !! reals and (2, nf) integers (owning element, element facet).
      real(kind=rp), allocatable :: dev_fr(:,:)
      integer, allocatable :: dev_fi(:,:)
-     !> Per-launch device counters, same order as lpt_wall_stats_t.
-     integer, allocatable :: dev_stats(:)
      !> Per-particle scratch of the OpenCL and Metal kernels: hit counts
      !! and contact normals (3 x LPT_WALL_MAX_BOUNCES), for up to
      !! scratch_cap particles.
@@ -229,6 +212,9 @@ module lpt_wall_geometry
      !! needed.
      type(c_ptr) :: cand_d = C_NULL_PTR
      integer :: cand_cap = 0
+     !> Number of particles kept by the broad phase (CUDA, HIP), one
+     !! unsigned integer on the device, cleared at each launch.
+     type(c_ptr) :: ncand_d = C_NULL_PTR
      !> Device copies.
      type(c_ptr) :: xf_d = C_NULL_PTR
      type(c_ptr) :: fr_d = C_NULL_PTR
@@ -238,7 +224,6 @@ module lpt_wall_geometry
      type(c_ptr) :: el_facets_d = C_NULL_PTR
      type(c_ptr) :: el_radius_d = C_NULL_PTR
      type(c_ptr) :: pc_d = C_NULL_PTR
-     type(c_ptr) :: stats_d = C_NULL_PTR
    contains
      !> Initialise from the mesh and a mask of wall facets.
      procedure, pass(this) :: init => lpt_wall_geometry_init
@@ -257,8 +242,6 @@ module lpt_wall_geometry
      !> Size the compacted index list of the two-phase search.
      procedure, pass(this) :: reserve_candidates => &
           lpt_wall_reserve_candidates
-     !> Add the per-launch device counters to the statistics.
-     procedure, pass(this) :: gather_stats => lpt_wall_gather_stats
   end type lpt_wall_geometry_t
 
 contains
@@ -369,9 +352,7 @@ contains
           call device_free(this%pc_d)
        end if
     end if
-    if (c_associated(this%stats_d)) then
-       call device_unmap(this%dev_stats, this%stats_d)
-    end if
+    if (c_associated(this%ncand_d)) call device_free(this%ncand_d)
     if (c_associated(this%hits_d)) call device_free(this%hits_d)
     if (c_associated(this%normals_d)) call device_free(this%normals_d)
     this%scratch_cap = 0
@@ -379,7 +360,6 @@ contains
     this%cand_cap = 0
     if (allocated(this%dev_fr)) deallocate(this%dev_fr)
     if (allocated(this%dev_fi)) deallocate(this%dev_fi)
-    if (allocated(this%dev_stats)) deallocate(this%dev_stats)
 
     if (allocated(this%zg)) deallocate(this%zg)
     if (allocated(this%xf)) deallocate(this%xf)
@@ -413,7 +393,6 @@ contains
     this%lx = 0
     this%n_facets = 0
     this%n_local_facets = 0
-    this%stats = lpt_wall_stats_t()
 
   end subroutine lpt_wall_geometry_free
 
@@ -1374,18 +1353,14 @@ contains
              if (status .eq. NEWTON_CONVERGED) then
                 call accept_root(st, al, nrm, valid)
              end if
-             if (.not. valid) then
-                this%stats%n_unresolved = this%stats%n_unresolved + 1_i8
-             end if
           else if (.not. valid) then
              if (status .eq. NEWTON_CONVERGED .or. &
                   (status .eq. NEWTON_OUTSIDE .and. graph)) then
                 ! The unique crossing is outside this patch or this step.
              else if (dep .lt. PATCH_MAX_DEPTH) then
                 subdivide = .true.
-             else
-                this%stats%n_unresolved = this%stats%n_unresolved + 1_i8
              end if
+             ! Otherwise unresolved at the finest patch level.
           end if
        else
           subdivide = .true.
@@ -1609,9 +1584,6 @@ contains
           if (conv) status = NEWTON_CONVERGED
           if (status .ne. NEWTON_NOT_CONVERGED) exit
        end do
-       if (status .eq. NEWTON_NOT_CONVERGED) then
-          this%stats%n_unresolved = this%stats%n_unresolved + 1_i8
-       end if
        if (.not. conv) cycle
        if (abs(u) .gt. 1.0_rp .or. al .lt. 0.0_rp .or. al .gt. 1.0_rp) cycle
        if (al .ge. alpha) cycle
@@ -1866,10 +1838,6 @@ contains
     if (el .lt. 1 .or. el .gt. size(this%el_radius)) return
     if (this%el_ptr(el) .ge. this%el_ptr(el + 1)) return
 
-    if (norm2(p1 - p0) + a .gt. this%el_radius(el)) then
-       this%stats%n_reach_exceeded = this%stats%n_reach_exceeded + 1_i8
-    end if
-
     q0 = p0
     q1 = p1
     do bounce = 1, LPT_WALL_MAX_BOUNCES + 1
@@ -1947,12 +1915,9 @@ contains
     nf = max(this%n_facets, 1)
     if (allocated(this%dev_fr)) deallocate(this%dev_fr)
     if (allocated(this%dev_fi)) deallocate(this%dev_fi)
-    if (allocated(this%dev_stats)) deallocate(this%dev_stats)
     allocate(this%dev_fr(LPT_WALL_NFR, nf), this%dev_fi(2, nf))
-    allocate(this%dev_stats(LPT_WALL_NSTATS))
     this%dev_fr = 0.0_rp
     this%dev_fi = 0
-    this%dev_stats = 0
     do f = 1, this%n_facets
        this%dev_fr(1:3, f) = this%origin(:, f)
        this%dev_fr(4, f) = this%orient(f)
@@ -2020,9 +1985,10 @@ contains
        call device_memcpy(this%pcache, this%pc_d, size(this%pcache), &
             HOST_TO_DEVICE, sync = .false.)
     end if
-    call device_map(this%dev_stats, this%stats_d, LPT_WALL_NSTATS)
-    call device_memcpy(this%dev_stats, this%stats_d, LPT_WALL_NSTATS, &
-         HOST_TO_DEVICE, sync = .true.)
+    if (.not. c_associated(this%ncand_d)) then
+       call device_alloc(this%ncand_d, 4_c_size_t)
+    end if
+    call device_sync()
 
   end subroutine lpt_wall_to_device
 
@@ -2062,25 +2028,6 @@ contains
     this%cand_cap = cap
 
   end subroutine lpt_wall_reserve_candidates
-
-  !> Add the per-launch device counters to the statistics and reset them on
-  !! the device. Called after every launch, so the 32-bit counters cannot
-  !! overflow and the warnings are raised in the step they occur.
-  subroutine lpt_wall_gather_stats(this)
-    class(lpt_wall_geometry_t), intent(inout) :: this
-
-    call device_memcpy(this%dev_stats, this%stats_d, LPT_WALL_NSTATS, &
-         DEVICE_TO_HOST, sync = .true.)
-    if (all(this%dev_stats .eq. 0)) return
-    this%stats%n_unresolved = this%stats%n_unresolved + &
-         int(this%dev_stats(1), i8)
-    this%stats%n_reach_exceeded = this%stats%n_reach_exceeded + &
-         int(this%dev_stats(2), i8)
-    this%dev_stats = 0
-    call device_memcpy(this%dev_stats, this%stats_d, LPT_WALL_NSTATS, &
-         HOST_TO_DEVICE, sync = .false.)
-
-  end subroutine lpt_wall_gather_stats
 
   !> Slot (1-based) of the subpatch with quadtree code cd at depth dep >= 1
   !! in the cache. The children of a patch with code cd have the codes

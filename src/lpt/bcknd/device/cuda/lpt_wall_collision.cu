@@ -74,7 +74,7 @@ extern "C" {
       void *acc_xlaglag, void *acc_ylaglag, void *acc_zlaglag,
       void *u_old, void *v_old, void *w_old,
       void *acc_x, void *acc_y, void *acc_z,
-      int *lag_len, real *e_n, int *n, void *ids, void *stats,
+      int *lag_len, real *e_n, int *n, void *ids, void *ncand,
       cudaStream_t strm) {
 
     if (*n <= 0) {
@@ -82,8 +82,9 @@ extern "C" {
     }
 
     /* Broad phase and compaction into ids; the kept count accumulates in
-       stats[LPT_ST_NCAND], which is zero on entry (reset by the host when
-       the counters are gathered after each launch). */
+       ncand, cleared here. Nothing is read back to the host, so the
+       launch stays asynchronous. */
+    CUDA_CHECK(cudaMemsetAsync(ncand, 0, sizeof(unsigned int), strm));
     const dim3 nthrds_b(LPT_BROAD_THREADS, 1, 1);
     const dim3 nblcks_b(((*n) + LPT_BROAD_THREADS - 1) / LPT_BROAD_THREADS,
                         1, 1);
@@ -93,7 +94,7 @@ extern "C" {
           (real *) pc, *pc_depth, *nelv, (int *) el_list,
           (real *) x_old, (real *) y_old, (real *) z_old,
           (real *) x, (real *) y, (real *) z, (real *) d,
-          *n, (int *) ids, (int *) ids + *n, (unsigned int *) stats);
+          *n, (int *) ids, (int *) ids + *n, (unsigned int *) ncand);
     CUDA_CHECK(cudaGetLastError());
 
     /* Resident narrow-phase blocks on this device, queried once */
@@ -137,7 +138,7 @@ extern "C" {
           (real *) u_old, (real *) v_old, (real *) w_old,
           (real *) acc_x, (real *) acc_y, (real *) acc_z,
           *lag_len, *e_n, (int *) ids, (int *) ids + *n,
-          (unsigned int *) stats);
+          (unsigned int *) ncand);
     CUDA_CHECK(cudaGetLastError());
   }
 

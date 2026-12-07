@@ -41,7 +41,7 @@
  * element candidate list, oriented bounding box and cached subpatch
  * bound tests of the first bounce (lpt_broad_phase) and appends the kept
  * particle indices to a persistent list with one atomic per warp; the
- * counter is the LPT_ST_NCAND entry of stats. The narrow phase runs the
+ * fill level is the single counter ncand. The narrow phase runs the
  * full collision (lpt_wall_collide_particle, shared with the other device
  * backends in lpt_wall_intersect.h, a port of lpt_wall_geometry.f90) for
  * the listed particles only, reading the count on the device, so no host
@@ -59,7 +59,7 @@
    device, and the 32 lanes run the same search together: every surface
    evaluation splits its lx * lx node sum over the lanes (lpt_eval_warp),
    the rest is computed identically on every lane, lane 0 writes the
-   particle and the counters. 0: one particle per thread. */
+   particle. 0: one particle per thread. */
 #ifndef LPT_NARROW_PER_WARP
 #define LPT_NARROW_PER_WARP 1
 #endif
@@ -93,7 +93,7 @@ lpt_wall_broad_kernel(
     const int n,
     int * __restrict__ ids,
     int * __restrict__ hints,
-    unsigned int * __restrict__ stats) {
+    unsigned int * __restrict__ ncand) {
 
   lpt_wall_geom<T> g;
   g.xf = 0;
@@ -113,19 +113,17 @@ lpt_wall_broad_kernel(
        base += blockDim.x * gridDim.x) {
     const int p = base + threadIdx.x;
     bool keep = false;
-    bool reach = false;
     int hint = 0;
     if (p < n)
       keep = lpt_broad_phase<T>(g, el_list[p],
                                 mk3(x_old[p], y_old[p], z_old[p]),
                                 mk3(x[p], y[p], z[p]), (T) 0.5 * d[p],
-                                reach, hint);
-    if (reach) atomicAdd(&stats[LPT_ST_REACH], 1u);
+                                hint);
     const unsigned int mask = __ballot_sync(0xffffffffu, keep);
     if (mask != 0u) {
       const int leader = __ffs(mask) - 1;
       unsigned int off = 0;
-      if (lane == leader) off = atomicAdd(&stats[LPT_ST_NCAND], __popc(mask));
+      if (lane == leader) off = atomicAdd(ncand, __popc(mask));
       off = __shfl_sync(0xffffffffu, off, leader);
       if (keep) {
         const unsigned int pos = off + __popc(mask & ((1u << lane) - 1u));
@@ -232,7 +230,7 @@ __global__ void lpt_wall_collide_kernel(
     const T e_n,
     const int * __restrict__ ids,
     const int * __restrict__ hints,
-    unsigned int * __restrict__ stats) {
+    unsigned int * __restrict__ ncand) {
 
 #if LPT_NARROW_PER_WARP
   /* The whole warp stays: the loop below is uniform over it */
@@ -261,28 +259,16 @@ __global__ void lpt_wall_collide_kernel(
   g.nelv = nelv;
 
   /* Written by the broad phase earlier in the same stream */
-  const int m = (int) stats[LPT_ST_NCAND];
+  const int m = (int) *ncand;
   for (int j = idx; j < m; j += str) {
     const int p = ids[j];
-    lpt_wall_cnt cnt;
-    for (int i = 0; i < LPT_NSTATS; i++) cnt.c[i] = 0;
-
     lpt_wall_collide_particle<T>(g, p, el_list, rst, x_old, y_old, z_old,
                                  x, y, z, d, u, v, w, u_lag, v_lag, w_lag,
                                  u_laglag, v_laglag, w_laglag, acc_xlag,
                                  acc_ylag, acc_zlag, acc_xlaglag,
                                  acc_ylaglag, acc_zlaglag, u_old, v_old,
                                  w_old, acc_x, acc_y, acc_z, lag_len, e_n,
-                                 cnt, false, hints[j]);
-    /* Counters: lane 0, the other lanes counted the same */
-    if (lane != 0) continue;
-
-    /* Only touch the global counters when something was counted (the
-       reach diagnostic is counted by the broad phase). */
-    for (int i = 0; i < LPT_NSTATS; i++) {
-      if (cnt.c[i] == 0) continue;
-      atomicAdd(&stats[i], cnt.c[i]);
-    }
+                                 hints[j]);
   }
 }
 

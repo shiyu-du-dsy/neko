@@ -98,10 +98,6 @@ static inline real3 lw_v3(real a, real b, real c) { return real3(a, b, c); }
 /* 64..71: oriented bounding box, not used by this backend */
 #define LPT_NFR 72
 
-#define LPT_ST_UNRESOLVED 0
-#define LPT_ST_REACH 1
-#define LPT_NSTATS 2
-
 /* Machine epsilon of the working precision, 2^-23 or 2^-52 */
 #define LPT_EPS (sizeof(real) == 8 ? (real) 2.220446049250313e-16f \
                  : (real) 1.1920928955078125e-7f)
@@ -519,7 +515,7 @@ LPT_INLINE void lw_seg_seg(real3 p0, real3 d0, real3 q0, real3 d1,
 /* rim_intersect, x0 facet-local */
 LPT_INLINE void lw_rim(lw_geom g, int f, real3 x0, real3 dx, real a,
                        LPT_P real *alpha, LPT_P int *found,
-                       LPT_P real3 *nc, LPT_P uint *cnt) {
+                       LPT_P real3 *nc) {
   const real eps = LPT_EPS;
   const real xmax = lw_max(fabs(x0.x), lw_max(fabs(x0.y), fabs(x0.z)));
   const real tolf = 64.0f * eps * (lw_fr(g, f, LPT_FR_SCALE) + xmax);
@@ -632,7 +628,6 @@ LPT_INLINE void lw_rim(lw_geom g, int f, real3 x0, real3 dx, real a,
       if (conv) status = LPT_NEWTON_CONVERGED;
       if (status != LPT_NEWTON_NOT_CONVERGED) break;
     }
-    if (status == LPT_NEWTON_NOT_CONVERGED) cnt[LPT_ST_UNRESOLVED] += 1;
     if (!conv) continue;
     if (fabs(u) > 1.0f || al < 0.0f || al > 1.0f || al >= *alpha) continue;
     if (lw_dot(dx, rr) >= 0.0f) continue;
@@ -667,7 +662,7 @@ LPT_INLINE void lw_facet_intersect(lw_geom g, int f, real3 x0g, real3 dx,
                                    real a, real sg, real tg, int have_guess,
                                    LPT_P real *alpha, LPT_P int *found,
                                    LPT_P real3 *nc, LPT_P int *is_rim,
-                                   real tie, LPT_P uint *cnt) {
+                                   real tie) {
   const real eps = LPT_EPS;
   const real half_pi = 1.5707963267948966f;
   *found = 0;
@@ -693,7 +688,7 @@ LPT_INLINE void lw_facet_intersect(lw_geom g, int f, real3 x0g, real3 dx,
   real al_r = *alpha;
   int fd_r = 0;
   real3 nc_r = LPT_V3(0.0f, 0.0f, 0.0f);
-  if (a > 0.0f) lw_rim(g, f, x0, dx, a, &al_r, &fd_r, &nc_r, cnt);
+  if (a > 0.0f) lw_rim(g, f, x0, dx, a, &al_r, &fd_r, &nc_r);
 
   real boxes[4 * LPT_PATCH_STACK];
   int depth[LPT_PATCH_STACK];
@@ -780,16 +775,14 @@ LPT_INLINE void lw_facet_intersect(lw_geom g, int f, real3 x0g, real3 dx,
         if (status == LPT_NEWTON_CONVERGED)
           valid = lw_accept(s, t, al, nrm, dx, tol_st, tol_al, alpha,
                             found, nc);
-        if (!valid) cnt[LPT_ST_UNRESOLVED] += 1;
       } else if (!valid) {
         if (status == LPT_NEWTON_CONVERGED ||
             (status == LPT_NEWTON_OUTSIDE && graph)) {
           /* the unique crossing is outside this patch or this step */
         } else if (dep < LPT_PATCH_MAX_DEPTH) {
           subdivide = 1;
-        } else {
-          cnt[LPT_ST_UNRESOLVED] += 1;
         }
+        /* otherwise unresolved at the finest patch level */
       }
     } else {
       subdivide = 1;
@@ -829,14 +822,11 @@ LPT_INLINE void lw_st_from_rst(int facet, real r, real s, real t,
 /* lpt_wall_collide: el is 1-based; returns the number of hits */
 LPT_INLINE int lw_collide(lw_geom g, int el, real3 p0, LPT_P real3 *p1,
                           real a, real e_n, LPT_P real3 *normals,
-                          int has_rst, real r0, real r1, real r2,
-                          LPT_P uint *cnt) {
+                          int has_rst, real r0, real r1, real r2) {
   const real eps = LPT_EPS;
   int n_hits = 0;
   if (el < 1 || el > g.nelv) return 0;
   if (g.el_ptr[el - 1] >= g.el_ptr[el]) return 0;
-  if (lw_nrm(lw_sub(*p1, p0)) + a > g.el_radius[el - 1])
-    cnt[LPT_ST_REACH] += 1;
 
   real3 q0 = p0, q1 = *p1;
   for (int bounce = 1; bounce <= LPT_WALL_MAX_BOUNCES + 1; bounce++) {
@@ -862,7 +852,7 @@ LPT_INLINE int lw_collide(lw_geom g, int el, real3 p0, LPT_P real3 *p1,
       int found, rim;
       real3 nc;
       lw_facet_intersect(g, f, q0, dx, a, sg, tg, have_guess, &al_c, &found,
-                         &nc, &rim, a_tie, cnt);
+                         &nc, &rim, a_tie);
       if (found) {
         if (rim && !rim_best) found = al_c < alpha - a_tie;
         else if (!rim && rim_best) found = al_c < alpha + a_tie;
@@ -926,15 +916,13 @@ kernel void lpt_wall_collide_kernel(device const float *xf [[ buffer(0) ]],
                                     device const float *d [[ buffer(15) ]],
                                     device int *hits [[ buffer(16) ]],
                                     device float *normals [[ buffer(17) ]],
-                                    device atomic_uint *stats
-                                    [[ buffer(18) ]],
-                                    constant int &lx [[ buffer(19) ]],
-                                    constant int &nelv [[ buffer(20) ]],
-                                    constant int &n [[ buffer(21) ]],
-                                    constant float &e_n [[ buffer(22) ]],
-                                    constant int &has_rst [[ buffer(23) ]],
-                                    device const float *pc [[ buffer(24) ]],
-                                    constant int &pc_depth [[ buffer(25) ]],
+                                    constant int &lx [[ buffer(18) ]],
+                                    constant int &nelv [[ buffer(19) ]],
+                                    constant int &n [[ buffer(20) ]],
+                                    constant float &e_n [[ buffer(21) ]],
+                                    constant int &has_rst [[ buffer(22) ]],
+                                    device const float *pc [[ buffer(23) ]],
+                                    constant int &pc_depth [[ buffer(24) ]],
                                     uint idx [[ thread_position_in_grid ]]) {
   if (idx >= (uint) n) return;
   const int p = (int) idx;
@@ -943,8 +931,6 @@ kernel void lpt_wall_collide_kernel(device const float *xf [[ buffer(0) ]],
   g.el_facets = el_facets; g.el_radius = el_radius; g.lx = lx; g.nelv = nelv;
   g.pc = pc; g.pc_depth = pc_depth;
 
-  uint cnt[LPT_NSTATS];
-  for (int i = 0; i < LPT_NSTATS; i++) cnt[i] = 0;
   hits[p] = 0;
   if (el_list[p] >= 0) {
     real3 p1 = LPT_V3(x[p], y[p], z[p]);
@@ -954,7 +940,7 @@ kernel void lpt_wall_collide_kernel(device const float *xf [[ buffer(0) ]],
                               0.5f * d[p], e_n, nrm, has_rst,
                               has_rst ? rst[3 * p] : 0.0f,
                               has_rst ? rst[3 * p + 1] : 0.0f,
-                              has_rst ? rst[3 * p + 2] : 0.0f, cnt);
+                              has_rst ? rst[3 * p + 2] : 0.0f);
     x[p] = p1.x;
     y[p] = p1.y;
     z[p] = p1.z;
@@ -964,10 +950,6 @@ kernel void lpt_wall_collide_kernel(device const float *xf [[ buffer(0) ]],
       normals[3 * (LPT_WALL_MAX_BOUNCES * p + k) + 1] = nrm[k].y;
       normals[3 * (LPT_WALL_MAX_BOUNCES * p + k) + 2] = nrm[k].z;
     }
-  }
-  for (int i = 0; i < LPT_NSTATS; i++) {
-    if (cnt[i] == 0) continue;
-    atomic_fetch_add_explicit(&stats[i], cnt[i], memory_order_relaxed);
   }
 }
 

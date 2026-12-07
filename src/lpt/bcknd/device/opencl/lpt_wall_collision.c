@@ -77,32 +77,32 @@ void opencl_lpt_wall_collide(void *xf, void *fr, void *fi, void *zg,
                              int *lx, int *nelv, void *el_list, void *rst,
                              void *x_old, void *y_old, void *z_old,
                              void *x, void *y, void *z, void *d,
-                             void *hits, void *normals, void *stats,
+                             void *hits, void *normals,
                              int *n, real *e_n, int *has_rst, void *pc,
                              int *pc_depth, void *strm) {
   if (*n < 1) return;
 
   cl_kernel kernel = lpt_wall_kernel("lpt_wall_collide_kernel");
 
-  void *bufs[19] = { xf, fr, fi, zg, el_ptr, el_facets, el_radius,
+  void *bufs[18] = { xf, fr, fi, zg, el_ptr, el_facets, el_radius,
                      el_list, rst, x_old, y_old, z_old, x, y, z, d,
-                     hits, normals, stats };
+                     hits, normals };
   /* rst is only read when has_rst is set, but needs a valid object */
   if (bufs[8] == NULL) bufs[8] = x;
 
-  for (int i = 0; i < 19; i++) {
+  for (int i = 0; i < 18; i++) {
     CL_CHECK(clSetKernelArg(kernel, i, sizeof(cl_mem), (void *) &bufs[i]));
   }
-  CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int), lx));
-  CL_CHECK(clSetKernelArg(kernel, 20, sizeof(int), nelv));
-  CL_CHECK(clSetKernelArg(kernel, 21, sizeof(int), n));
-  CL_CHECK(clSetKernelArg(kernel, 22, sizeof(real), e_n));
-  CL_CHECK(clSetKernelArg(kernel, 23, sizeof(int), has_rst));
+  CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int), lx));
+  CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int), nelv));
+  CL_CHECK(clSetKernelArg(kernel, 20, sizeof(int), n));
+  CL_CHECK(clSetKernelArg(kernel, 21, sizeof(real), e_n));
+  CL_CHECK(clSetKernelArg(kernel, 22, sizeof(int), has_rst));
   /* pc is only read when pc_depth > 0, but needs a valid object */
   void *pc_buf = pc != NULL ? pc : fr;
   const int pc_depth_r = pc != NULL ? *pc_depth : 0;
-  CL_CHECK(clSetKernelArg(kernel, 24, sizeof(cl_mem), (void *) &pc_buf));
-  CL_CHECK(clSetKernelArg(kernel, 25, sizeof(int), &pc_depth_r));
+  CL_CHECK(clSetKernelArg(kernel, 23, sizeof(cl_mem), (void *) &pc_buf));
+  CL_CHECK(clSetKernelArg(kernel, 24, sizeof(int), &pc_depth_r));
 
   lpt_wall_enqueue(kernel, *n, strm);
   CL_CHECK(clReleaseKernel(kernel));
