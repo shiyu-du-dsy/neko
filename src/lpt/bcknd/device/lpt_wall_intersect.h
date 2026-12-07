@@ -106,7 +106,7 @@
 #define LPT_ST_BOUNCES 6
 /* Deepest cached subpatch level visited by the broad phase */
 #ifndef LPT_BROAD_PC_DEPTH
-#define LPT_BROAD_PC_DEPTH 2
+#define LPT_BROAD_PC_DEPTH 4
 #endif
 
 template<typename T> LPT_DEV T lpt_eps();
