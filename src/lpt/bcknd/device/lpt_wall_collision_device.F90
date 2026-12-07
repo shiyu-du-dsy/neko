@@ -46,7 +46,7 @@ module lpt_wall_collision_device
   use device, only : device_alloc
   use mpi_f08, only : MPI_Wtime
   use, intrinsic :: iso_c_binding, only : c_int, c_ptr, c_associated, &
-       c_float, c_size_t
+       c_size_t
   implicit none
   private
 
@@ -182,26 +182,10 @@ module lpt_wall_collision_device
        type(c_ptr), value :: xf, fr, zg, pc, strm
        integer(c_int) :: lx, nf, nslot
      end subroutine cuda_lpt_wall_patch_cache
-
-     !> Enable or disable the CUDA kernel timers.
-     subroutine cuda_lpt_wall_prof(on) bind(c, name = 'cuda_lpt_wall_prof')
-       use, intrinsic :: iso_c_binding
-       implicit none
-       integer(c_int) :: on
-     end subroutine cuda_lpt_wall_prof
-
-     !> Kernel times (ms) of the last launch, -1 if not available.
-     subroutine cuda_lpt_wall_prof_times(t_broad, t_narrow) &
-          bind(c, name = 'cuda_lpt_wall_prof_times')
-       use, intrinsic :: iso_c_binding
-       implicit none
-       real(c_float) :: t_broad, t_narrow
-     end subroutine cuda_lpt_wall_prof_times
   end interface
 #endif
 
-  public :: lpt_wall_collide_device, lpt_wall_prof_device, &
-       lpt_wall_prof_times_device, lpt_wall_patch_cache_device
+  public :: lpt_wall_collide_device, lpt_wall_patch_cache_device
 
 contains
 
@@ -230,32 +214,6 @@ contains
     g%pc_time = real(MPI_Wtime() - t0, rp)
 #endif
   end subroutine lpt_wall_patch_cache_device
-
-  !> Enable or disable the device kernel timers of the wall collisions
-  !! (CUDA; no effect on the other backends).
-  subroutine lpt_wall_prof_device(on)
-    logical, intent(in) :: on
-#ifdef HAVE_CUDA
-    integer(c_int) :: on_
-    on_ = merge(1_c_int, 0_c_int, on)
-    call cuda_lpt_wall_prof(on_)
-#endif
-  end subroutine lpt_wall_prof_device
-
-  !> Broad- and narrow-phase kernel times (ms) of the last launch; -1 when
-  !! not available (timers off, nothing launched, other backends).
-  subroutine lpt_wall_prof_times_device(t_broad, t_narrow)
-    real(kind=rp), intent(out) :: t_broad, t_narrow
-#ifdef HAVE_CUDA
-    real(c_float) :: tb, tn
-    call cuda_lpt_wall_prof_times(tb, tn)
-    t_broad = real(tb, rp)
-    t_narrow = real(tn, rp)
-#else
-    t_broad = -1.0_rp
-    t_narrow = -1.0_rp
-#endif
-  end subroutine lpt_wall_prof_times_device
 
   !> Detect and resolve wall collisions of all local particles on the
   !! device. The geometry must have been copied with

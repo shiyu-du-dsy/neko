@@ -110,14 +110,9 @@ module lpt_wall_geometry
   integer, public, parameter :: LPT_WALL_NFR = 72
   !> Number of counters kept on the device (LPT_ST_* in
   !! lpt_wall_intersect.h): patches left unresolved, particles exceeding
-  !! the reach, (CUDA, HIP) the fill level of the compacted index list of
-  !! the broad phase, and (CUDA) the particles meeting a facet box in the
-  !! broad phase, those of them rejected by the subpatch bounds, the
-  !! particles that hit a wall, the number of wall contacts, the
-  !! narrow-phase work counters (LPT_WALL_NNW, LPT_NW_* in
-  !! lpt_wall_intersect.h) and the largest patch count of one particle.
-  integer, public, parameter :: LPT_WALL_NNW = 14
-  integer, public, parameter :: LPT_WALL_NSTATS = 7 + LPT_WALL_NNW + 7
+  !! the reach, and (CUDA, HIP) the fill level of the compacted index list
+  !! of the broad phase.
+  integer, public, parameter :: LPT_WALL_NSTATS = 3
   !> Largest lx supported by the device kernels.
   integer, public, parameter :: LPT_WALL_MAX_LX_DEVICE = 16
   !> Number of reals in a cached subpatch bound: bounding-sphere centre (3,
@@ -135,38 +130,6 @@ module lpt_wall_geometry
      integer(kind=i8) :: n_unresolved = 0_i8
      !> Particles exceeding the supported per-step displacement.
      integer(kind=i8) :: n_reach_exceeded = 0_i8
-     !> Broad phase of the last launch (CUDA): particles meeting a facet
-     !! box, those of them rejected by the subpatch bounds, and the
-     !! particles passed to the narrow phase.
-     integer :: last_obb = 0
-     integer :: last_subpatch = 0
-     integer :: last_kept = 0
-     !> Narrow phase of the last launch (CUDA): particles that hit a wall
-     !! and the number of wall contacts.
-     integer :: last_hits = 0
-     integer :: last_bounces = 0
-     !> Narrow-phase work of the last launch (CUDA), in the order of the
-     !! LPT_NW_* counters of lpt_wall_intersect.h: surface Newton calls,
-     !! converged, iterations, singular, not converged, outside, accepted,
-     !! hinted calls, hinted converged, hinted iterations, rim calls, rim
-     !! Newton solves, rim iterations, patches visited.
-     integer :: last_nw(LPT_WALL_NNW) = 0
-     !> Largest number of patches visited for one particle (last launch).
-     integer :: last_patch_max = 0
-     !> Particles pushed out of the wall at the start of the step (last
-     !! launch, CUDA).
-     integer :: last_pushed = 0
-     !> Particles pushed out of the wall, accumulated over the run (CUDA).
-     integer(kind=i8) :: n_pushed = 0_i8
-     !> Narrow-phase time per particle (last launch, CUDA profiler, ns):
-     !! sum over the particles, slowest particle with its patches visited
-     !! and Newton iterations, push-out time sum and max.
-     integer :: last_t_sum = 0
-     integer :: last_t_max = 0
-     integer :: last_t_max_patches = 0
-     integer :: last_t_max_iters = 0
-     integer :: last_t_push_sum = 0
-     integer :: last_t_push_max = 0
   end type lpt_wall_stats_t
 
   !> High-order wall facets near the local mesh partition, including copies
@@ -2108,30 +2071,11 @@ contains
 
     call device_memcpy(this%dev_stats, this%stats_d, LPT_WALL_NSTATS, &
          DEVICE_TO_HOST, sync = .true.)
-    this%stats%last_kept = this%dev_stats(3)
-    this%stats%last_obb = this%dev_stats(4)
-    this%stats%last_subpatch = this%dev_stats(5)
-    this%stats%last_hits = this%dev_stats(6)
-    this%stats%last_bounces = this%dev_stats(7)
-    this%stats%last_nw = this%dev_stats(8:7 + LPT_WALL_NNW)
-    this%stats%last_patch_max = this%dev_stats(8 + LPT_WALL_NNW)
-    this%stats%last_pushed = this%dev_stats(9 + LPT_WALL_NNW)
-    ! C slots 23..27: time sum, slowest particle (64-bit word at the even
-    ! slot 24: low word patches << 16 | iterations, high word time), push-out
-    ! time sum and max
-    this%stats%last_t_sum = this%dev_stats(24)
-    this%stats%last_t_max = this%dev_stats(26)
-    this%stats%last_t_max_patches = ishft(this%dev_stats(25), -16)
-    this%stats%last_t_max_iters = iand(this%dev_stats(25), 65535)
-    this%stats%last_t_push_sum = this%dev_stats(27)
-    this%stats%last_t_push_max = this%dev_stats(28)
     if (all(this%dev_stats .eq. 0)) return
     this%stats%n_unresolved = this%stats%n_unresolved + &
          int(this%dev_stats(1), i8)
     this%stats%n_reach_exceeded = this%stats%n_reach_exceeded + &
          int(this%dev_stats(2), i8)
-    this%stats%n_pushed = this%stats%n_pushed + &
-         int(this%dev_stats(9 + LPT_WALL_NNW), i8)
     this%dev_stats = 0
     call device_memcpy(this%dev_stats, this%stats_d, LPT_WALL_NSTATS, &
          HOST_TO_DEVICE, sync = .false.)

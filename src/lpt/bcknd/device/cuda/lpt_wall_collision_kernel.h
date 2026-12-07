@@ -114,21 +114,13 @@ lpt_wall_broad_kernel(
     const int p = base + threadIdx.x;
     bool keep = false;
     bool reach = false;
-    bool obb = false;
     int hint = 0;
     if (p < n)
       keep = lpt_broad_phase<T>(g, el_list[p],
                                 mk3(x_old[p], y_old[p], z_old[p]),
                                 mk3(x[p], y[p], z[p]), (T) 0.5 * d[p],
-                                reach, obb, hint);
+                                reach, hint);
     if (reach) atomicAdd(&stats[LPT_ST_REACH], 1u);
-    /* Box and subpatch diagnostics, one atomic per warp */
-    const unsigned int m_obb = __ballot_sync(0xffffffffu, obb);
-    const unsigned int m_sub = __ballot_sync(0xffffffffu, obb && !keep);
-    if (lane == 0 && m_obb != 0u) {
-      atomicAdd(&stats[LPT_ST_OBB], __popc(m_obb));
-      if (m_sub != 0u) atomicAdd(&stats[LPT_ST_SUBREJ], __popc(m_sub));
-    }
     const unsigned int mask = __ballot_sync(0xffffffffu, keep);
     if (mask != 0u) {
       const int leader = __ffs(mask) - 1;
@@ -275,21 +267,15 @@ __global__ void lpt_wall_collide_kernel(
     lpt_wall_cnt cnt;
     for (int i = 0; i < LPT_NSTATS; i++) cnt.c[i] = 0;
 
-    const unsigned long long t0 = lpt_timer_ns();
-    const int nh =
-      lpt_wall_collide_particle<T>(g, p, el_list, rst, x_old, y_old, z_old,
-                                   x, y, z, d, u, v, w, u_lag, v_lag, w_lag,
-                                   u_laglag, v_laglag, w_laglag, acc_xlag,
-                                   acc_ylag, acc_zlag, acc_xlaglag,
-                                   acc_ylaglag, acc_zlaglag, u_old, v_old,
-                                   w_old, acc_x, acc_y, acc_z, lag_len, e_n,
-                                   cnt, false, hints[j]);
-    /* Counters: lane 0 only, the other lanes counted the same */
+    lpt_wall_collide_particle<T>(g, p, el_list, rst, x_old, y_old, z_old,
+                                 x, y, z, d, u, v, w, u_lag, v_lag, w_lag,
+                                 u_laglag, v_laglag, w_laglag, acc_xlag,
+                                 acc_ylag, acc_zlag, acc_xlaglag,
+                                 acc_ylaglag, acc_zlaglag, u_old, v_old,
+                                 w_old, acc_x, acc_y, acc_z, lag_len, e_n,
+                                 cnt, false, hints[j]);
+    /* Counters: lane 0, the other lanes counted the same */
     if (lane != 0) continue;
-    if (nh > 0) {
-      atomicAdd(&stats[LPT_ST_HITS], 1u);
-      atomicAdd(&stats[LPT_ST_BOUNCES], (unsigned int) nh);
-    }
 
     /* Only touch the global counters when something was counted (the
        reach diagnostic is counted by the broad phase). */
@@ -297,27 +283,6 @@ __global__ void lpt_wall_collide_kernel(
       if (cnt.c[i] == 0) continue;
       atomicAdd(&stats[i], cnt.c[i]);
     }
-    for (int i = 0; i < LPT_NNW; i++) {
-      if (cnt.nw[i] == 0u) continue;
-      atomicAdd(&stats[LPT_ST_NEWTON + i], cnt.nw[i]);
-    }
-    atomicMax(&stats[LPT_ST_PATCH_MAX], cnt.nw[LPT_NW_PATCHES]);
-    if (cnt.pushed > 0u) atomicAdd(&stats[LPT_ST_PUSHED], cnt.pushed);
-
-    /* Per-particle time (ns), with the work of the slowest particle */
-    const unsigned long long dt = lpt_timer_ns() - t0;
-    const unsigned int dt32 =
-      (unsigned int) (dt < 0xffffffffull ? dt : 0xffffffffull);
-    const unsigned int np = cnt.nw[LPT_NW_PATCHES] < 0xffffu ?
-      cnt.nw[LPT_NW_PATCHES] : 0xffffu;
-    const unsigned int it = cnt.nw[LPT_NW_ITERS] < 0xffffu ?
-      cnt.nw[LPT_NW_ITERS] : 0xffffu;
-    atomicAdd(&stats[LPT_ST_T_SUM], dt32);
-    atomicMax((unsigned long long *) &stats[LPT_ST_T_MAX],
-              ((unsigned long long) dt32 << 32) |
-              ((unsigned long long) np << 16) | it);
-    atomicAdd(&stats[LPT_ST_T_PUSH_SUM], cnt.t_push);
-    atomicMax(&stats[LPT_ST_T_PUSH_MAX], cnt.t_push);
   }
 }
 

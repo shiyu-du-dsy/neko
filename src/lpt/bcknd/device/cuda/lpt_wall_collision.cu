@@ -37,37 +37,7 @@
 #include <device/cuda/check.h>
 #include <lpt/bcknd/device/cuda/lpt_wall_collision_kernel.h>
 
-/* Optional kernel timers (lpt_wall_prof): events before the broad phase,
-   between the phases and after the narrow phase of the last launch */
-static int lpt_prof_on = 0;
-static int lpt_prof_valid = 0;
-static cudaEvent_t lpt_prof_ev[3];
-
 extern "C" {
-
-  /** Enable (on != 0) or disable the kernel timers */
-  void cuda_lpt_wall_prof(int *on) {
-    if (*on && !lpt_prof_on) {
-      for (int i = 0; i < 3; i++) CUDA_CHECK(cudaEventCreate(&lpt_prof_ev[i]));
-    } else if (!*on && lpt_prof_on) {
-      for (int i = 0; i < 3; i++) CUDA_CHECK(cudaEventDestroy(lpt_prof_ev[i]));
-      lpt_prof_valid = 0;
-    }
-    lpt_prof_on = *on ? 1 : 0;
-  }
-
-  /** Broad- and narrow-phase kernel times (ms) of the last launch; -1 when
-      the timers are off or nothing was launched since the last call */
-  void cuda_lpt_wall_prof_times(float *t_broad, float *t_narrow) {
-    *t_broad = -1.0f;
-    *t_narrow = -1.0f;
-    if (!lpt_prof_on || !lpt_prof_valid) return;
-    CUDA_CHECK(cudaEventSynchronize(lpt_prof_ev[2]));
-    CUDA_CHECK(cudaEventElapsedTime(t_broad, lpt_prof_ev[0], lpt_prof_ev[1]));
-    CUDA_CHECK(cudaEventElapsedTime(t_narrow, lpt_prof_ev[1],
-                                    lpt_prof_ev[2]));
-    lpt_prof_valid = 0;
-  }
 
   /** Build the subpatch bound cache pc (LPT_NPC x nslot x nf) on the
       device, blocking */
@@ -117,7 +87,6 @@ extern "C" {
     const dim3 nthrds_b(LPT_BROAD_THREADS, 1, 1);
     const dim3 nblcks_b(((*n) + LPT_BROAD_THREADS - 1) / LPT_BROAD_THREADS,
                         1, 1);
-    if (lpt_prof_on) CUDA_CHECK(cudaEventRecord(lpt_prof_ev[0], strm));
     lpt_wall_broad_kernel<real>
       <<<nblcks_b, nthrds_b, 0, strm>>>(
           (real *) fr, (int *) el_ptr, (int *) el_facets, (real *) el_radius,
@@ -126,7 +95,6 @@ extern "C" {
           (real *) x, (real *) y, (real *) z, (real *) d,
           *n, (int *) ids, (int *) ids + *n, (unsigned int *) stats);
     CUDA_CHECK(cudaGetLastError());
-    if (lpt_prof_on) CUDA_CHECK(cudaEventRecord(lpt_prof_ev[1], strm));
 
     /* Resident narrow-phase blocks on this device, queried once */
     static int max_blcks = 0;
@@ -171,10 +139,6 @@ extern "C" {
           *lag_len, *e_n, (int *) ids, (int *) ids + *n,
           (unsigned int *) stats);
     CUDA_CHECK(cudaGetLastError());
-    if (lpt_prof_on) {
-      CUDA_CHECK(cudaEventRecord(lpt_prof_ev[2], strm));
-      lpt_prof_valid = 1;
-    }
   }
 
 }

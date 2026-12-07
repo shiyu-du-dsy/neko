@@ -95,53 +95,6 @@
 /* Device counter after the diagnostic ones (CUDA, HIP): particles kept by
    the broad phase, also the fill level of the compacted index list */
 #define LPT_ST_NCAND 2
-/* Broad-phase diagnostics (CUDA): particles whose path meets the box of at
-   least one candidate facet, and those of them rejected by the cached
-   subpatch bounds of every such facet (lpt_subpatch_reject) */
-#define LPT_ST_OBB 3
-#define LPT_ST_SUBREJ 4
-/* Narrow-phase results (CUDA): particles that hit a wall at least once,
-   and the total number of wall contacts (bounces) */
-#define LPT_ST_HITS 5
-#define LPT_ST_BOUNCES 6
-/* Narrow-phase work counters (CUDA profiler), the LPT_NW_* entries of
-   lpt_wall_cnt::nw, summed into stats from LPT_ST_NEWTON on:
-   surface Newton solves (calls, converged, iterations, outcome of the
-   others, accepted roots, and the calls started from the broad-phase
-   hint), the edge and corner search (lpt_rim calls, edge Newton solves
-   and their Jacobian steps) and the patches popped in the descent. The
-   largest number of patches of one particle is kept by atomicMax in
-   LPT_ST_PATCH_MAX. */
-#define LPT_ST_NEWTON 7
-#define LPT_NW_CALLS 0
-#define LPT_NW_CONV 1
-#define LPT_NW_ITERS 2
-#define LPT_NW_SING 3
-#define LPT_NW_NCONV 4
-#define LPT_NW_OUT 5
-#define LPT_NW_ACCEPT 6
-#define LPT_NW_HCALLS 7
-#define LPT_NW_HCONV 8
-#define LPT_NW_HITERS 9
-#define LPT_NW_RIM 10
-#define LPT_NW_RIM_SOLVES 11
-#define LPT_NW_RIM_ITERS 12
-#define LPT_NW_PATCHES 13
-#define LPT_NNW 14
-#define LPT_ST_PATCH_MAX (LPT_ST_NEWTON + LPT_NNW)
-/* Particles pushed out of the wall at the start of the step
-   (lpt_push_out, CUDA counter) */
-#define LPT_ST_PUSHED (LPT_ST_PATCH_MAX + 1)
-/* Per-particle narrow-phase timers (CUDA profiler, ns): sum over the
-   particles; the slowest particle as one 64-bit word at an even slot
-   (time << 32 | patches << 16 | Newton iterations), so the work of the
-   slowest particle is recorded with its time; push-out time sum and max */
-#define LPT_ST_T_SUM (LPT_ST_PUSHED + 1)
-#define LPT_ST_T_MAX 24
-static_assert(LPT_ST_T_MAX == LPT_ST_T_SUM + 1 && LPT_ST_T_MAX % 2 == 0,
-              "LPT_ST_T_MAX must follow LPT_ST_T_SUM at an even slot");
-#define LPT_ST_T_PUSH_SUM (LPT_ST_T_MAX + 2)
-#define LPT_ST_T_PUSH_MAX (LPT_ST_T_PUSH_SUM + 1)
 /* Broad-phase patch hint for the narrow-phase Newton guess (CUDA): the
    first leaf patch of the cache that the broad phase could not exclude,
    encoded as (facet << 8) | quadtree code at the cache depth, 0 if none.
@@ -221,45 +174,10 @@ LPT_DEV const T *pc_of(const lpt_wall_geom<T> &g, int f, int dep, int cd) {
     ((size_t) lpt_pc_nslot(g.pc_depth) * (f - 1) + slot);
 }
 
-/* Per-thread counters, added to the global ones once per particle; nw
-   counts the surface Newton solves (profiler, CUDA) */
+/* Per-thread counters, added to the global ones once per particle */
 struct lpt_wall_cnt {
   unsigned int c[LPT_NSTATS];
-  unsigned int nw[LPT_NNW] = {};
-  unsigned int pushed = 0u;
-  unsigned int t_push = 0u;
 };
-
-/* Device clock in ns (0 where not available) */
-LPT_DEV unsigned long long lpt_timer_ns() {
-#if defined(__CUDACC__)
-  unsigned long long t;
-  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-  return t;
-#else
-  return 0ull;
-#endif
-}
-
-/* Count one surface Newton solve; hinted: started from the broad-phase
-   hint */
-LPT_DEV void lpt_cnt_newton(lpt_wall_cnt &cnt, int status, int iters,
-                            bool hinted) {
-  const unsigned int it = (unsigned int) (iters > 0 ? iters : 0);
-  cnt.nw[LPT_NW_CALLS] += 1u;
-  cnt.nw[LPT_NW_ITERS] += it;
-  switch (status) {
-  case LPT_NEWTON_CONVERGED: cnt.nw[LPT_NW_CONV] += 1u; break;
-  case LPT_NEWTON_SINGULAR: cnt.nw[LPT_NW_SING] += 1u; break;
-  case LPT_NEWTON_OUTSIDE: cnt.nw[LPT_NW_OUT] += 1u; break;
-  default: cnt.nw[LPT_NW_NCONV] += 1u; break;
-  }
-  if (hinted) {
-    cnt.nw[LPT_NW_HCALLS] += 1u;
-    cnt.nw[LPT_NW_HITERS] += it;
-    if (status == LPT_NEWTON_CONVERGED) cnt.nw[LPT_NW_HCONV] += 1u;
-  }
-}
 
 template<typename T>
 LPT_DEV const T *fr_of(const lpt_wall_geom<T> &g, int f) {
@@ -763,7 +681,6 @@ LPT_DEV void lpt_rim(const lpt_wall_geom<T> &g, int f, lpt_v3<T> x0,
   const T *rec = fr_of(g, f);
   const T xmax = lpt_max(fabs(x0.x), lpt_max(fabs(x0.y), fabs(x0.z)));
   const T tolf = (T) 64 * eps * (rec[LPT_FR_SCALE] + xmax);
-  cnt.nw[LPT_NW_RIM] += 1u;
 
   for (int k = 1; k <= 4; k++) {
     const lpt_v3<T> e0 = fr3(g, f, LPT_FR_CX + 3 * (k - 1));
@@ -819,7 +736,6 @@ LPT_DEV void lpt_rim(const lpt_wall_geom<T> &g, int f, lpt_v3<T> x0,
       al = lpt_clamp(attempt == 1 ? al_entry : al_close, (T) -0.5, (T) 1.5);
       conv = false;
       status = LPT_NEWTON_NOT_CONVERGED;
-      cnt.nw[LPT_NW_RIM_SOLVES] += 1u;
       lpt_v3<T> e, ep, epp;
       lpt_edge_point(g, f, k, u, e, ep, epp);
       rr = x0 + al * dx - e;
@@ -843,7 +759,6 @@ LPT_DEV void lpt_rim(const lpt_wall_geom<T> &g, int f, lpt_v3<T> x0,
           if (g1 > (T) 0) status = LPT_NEWTON_OUTSIDE;
           break;
         }
-        cnt.nw[LPT_NW_RIM_ITERS] += 1u;
         const T dal = -(j22 * g1 - j12 * g2) / det;
         const T du = -(j11 * g2 - j21 * g1) / det;
         T lam = 1, altry = al, utry = u, g1t = g1, g2t = g2, gnt = gn;
@@ -997,7 +912,6 @@ LPT_DEV void lpt_facet_intersect(const lpt_wall_geom<T> &g, int f,
     const int dep = depth[top];
     const int cd = code[top];
     top--;
-    cnt.nw[LPT_NW_PATCHES] += 1u;
 
     lpt_v3<T> c, axis;
     T r, theta, slab[2];
@@ -1030,12 +944,10 @@ LPT_DEV void lpt_facet_intersect(const lpt_wall_geom<T> &g, int f,
     const T tm = (T) 0.5 * (box[2] + box[3]);
     if (graph || dep == LPT_PATCH_MAX_DEPTH) {
       T s0 = sm, t0 = tm;
-      bool hinted = false;
       if (have_hint && sh >= box[0] && sh <= box[1] && th >= box[2] &&
           th <= box[3]) {
         s0 = sh;
         t0 = th;
-        hinted = true;
       } else if (dep == 0 && have_guess) {
         s0 = lpt_clamp(sg, (T) -1, (T) 1);
         t0 = lpt_clamp(tg, (T) -1, (T) 1);
@@ -1052,27 +964,22 @@ LPT_DEV void lpt_facet_intersect(const lpt_wall_geom<T> &g, int f,
       int iters;
       int status = lpt_newton(g, f, x0, dx, a, box, s0, t0, al0, false, s,
                               t, al, nrm, iters);
-      lpt_cnt_newton(cnt, status, iters, hinted);
       if ((status == LPT_NEWTON_SINGULAR ||
            status == LPT_NEWTON_NOT_CONVERGED) && a > (T) 0 &&
           rec[LPT_FR_PLANAR] == (T) 0) {
         status = lpt_newton(g, f, x0, dx, a, box, s0, t0, al0, true, s, t,
                             al, nrm, iters);
-        lpt_cnt_newton(cnt, status, iters, hinted);
       }
       bool valid = false;
       if (status == LPT_NEWTON_CONVERGED)
         valid = lpt_accept(s, t, al, nrm, dx, tol_st, tol_al, alpha, found,
                            nc);
-      if (valid) cnt.nw[LPT_NW_ACCEPT] += 1u;
       if (!valid && !graph && dep == LPT_PATCH_MAX_DEPTH) {
         status = lpt_newton(g, f, x0, dx, a, box, sm, tm, a_out, a > (T) 0,
                             s, t, al, nrm, iters);
-        lpt_cnt_newton(cnt, status, iters, false);
         if (status == LPT_NEWTON_CONVERGED)
           valid = lpt_accept(s, t, al, nrm, dx, tol_st, tol_al, alpha,
                              found, nc);
-        if (valid) cnt.nw[LPT_NW_ACCEPT] += 1u;
         if (!valid) cnt.c[LPT_ST_UNRESOLVED] += 1;
       } else if (!valid) {
         if (status == LPT_NEWTON_CONVERGED ||
@@ -1278,9 +1185,7 @@ LPT_DEV int lpt_collide(const lpt_wall_geom<T> &g, int el, lpt_v3<T> p0,
 
   lpt_v3<T> q0 = p0, q1 = p1;
   /* Repair a start position that overlaps the wall */
-  const unsigned long long tp0 = lpt_timer_ns();
-  if (lpt_push_out(g, el, q0, a)) cnt.pushed += 1u;
-  cnt.t_push += (unsigned int) (lpt_timer_ns() - tp0);
+  lpt_push_out(g, el, q0, a);
   for (int bounce = 1; bounce <= LPT_WALL_MAX_BOUNCES + 1; bounce++) {
     const lpt_v3<T> dx = q1 - q0;
     if (!(nrm3(dx) > (T) 0)) break;
@@ -1555,8 +1460,8 @@ LPT_DEV bool lpt_subpatch_reject(const lpt_wall_geom<T> &g, int f,
  * discards a patch with the same tests.
  *
  * Also flags the reach diagnostic exactly as lpt_collide does, which the
- * narrow phase then skips (count_reach = false), and obb, whether the path
- * met at least one facet box (diagnostic), and hint, the first leaf patch
+ * narrow phase then skips (count_reach = false), and hint, the first leaf
+ * patch
  * that could not be excluded as (facet << 8) | code (0 without the cache
  * or with LPT_WALL_BROAD_HINT 0), the Newton guess of the narrow phase.
  * Of g, only fr, el_ptr, el_facets, el_radius, nelv, pc and pc_depth are
@@ -1565,9 +1470,8 @@ LPT_DEV bool lpt_subpatch_reject(const lpt_wall_geom<T> &g, int f,
 template<typename T>
 LPT_DEV bool lpt_broad_phase(const lpt_wall_geom<T> &g, int el0,
                              lpt_v3<T> p0, lpt_v3<T> p1, T a,
-                             bool &reach, bool &obb, int &hint) {
+                             bool &reach, int &hint) {
   reach = false;
-  obb = false;
   hint = 0;
   const int el = el0 + 1;
   if (el0 < 0 || el > g.nelv) return false;
@@ -1600,25 +1504,22 @@ LPT_DEV bool lpt_broad_phase(const lpt_wall_geom<T> &g, int el0,
       /* With the cache: the narrow phase's own box test (exact clipping),
          then its patch descent on the same bounds */
       if (lpt_obb_miss(rec, xc, dx, a, (T) 64 * eps * L)) continue;
-      obb = true;
       int leaf;
       if (lpt_subpatch_reject(g, f, rec, x0, dx, a, dl1, leaf)) continue;
       if (LPT_WALL_BROAD_HINT && leaf >= 0) hint = (f << 8) | leaf;
     }
-    obb = true;
     return true;
   }
   return false;
 }
 
-/* Broad phase without the box diagnostic (HIP) */
+/* Broad phase without the patch hint (HIP) */
 template<typename T>
 LPT_DEV bool lpt_broad_phase(const lpt_wall_geom<T> &g, int el0,
                              lpt_v3<T> p0, lpt_v3<T> p1, T a,
                              bool &reach) {
-  bool obb;
   int hint;
-  return lpt_broad_phase(g, el0, p0, p1, a, reach, obb, hint);
+  return lpt_broad_phase(g, el0, p0, p1, a, reach, hint);
 }
 
 #endif /* __LPT_WALL_INTERSECT_H__ */
