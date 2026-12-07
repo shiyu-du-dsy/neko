@@ -52,6 +52,15 @@
 
 #define LPT_BROAD_THREADS 256
 #define LPT_NARROW_THREADS 128
+/* Narrow phase with one particle per warp (lane 0 works): the kept
+   particles are contiguous in the compacted list and their collision
+   searches diverge, so with one particle per thread a warp runs its ~32
+   particles one after the other on a single SM. One particle per warp
+   spreads them over the device; the kernel time becomes that of the
+   slowest particle. 0: one particle per thread. */
+#ifndef LPT_NARROW_PER_WARP
+#define LPT_NARROW_PER_WARP 1
+#endif
 
 /*
  * Broad phase. The loop bound is uniform per block, so whole warps take
@@ -231,8 +240,15 @@ __global__ void lpt_wall_collide_kernel(
     const int * __restrict__ hints,
     unsigned int * __restrict__ stats) {
 
+#if LPT_NARROW_PER_WARP
+  /* No warp-level operations below, so idle lanes may leave */
+  if (threadIdx.x % warpSize != 0) return;
+  const int idx = (blockIdx.x * blockDim.x + threadIdx.x) / warpSize;
+  const int str = (blockDim.x * gridDim.x) / warpSize;
+#else
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   const int str = blockDim.x * gridDim.x;
+#endif
 
   lpt_wall_geom<T> g;
   g.xf = xf;

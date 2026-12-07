@@ -143,7 +143,13 @@ extern "C" {
     /* Narrow phase over the kept particles. Their number is only known on
        the device: launch a grid that fills the device (grid-stride loop),
        or one thread per particle if that is fewer. */
-    const int nb_n = ((*n) + LPT_NARROW_THREADS - 1) / LPT_NARROW_THREADS;
+#if LPT_NARROW_PER_WARP
+    /* One warp per particle */
+    const int ppb = LPT_NARROW_THREADS / 32;
+#else
+    const int ppb = LPT_NARROW_THREADS;
+#endif
+    const int nb_n = ((*n) + ppb - 1) / ppb;
     const dim3 nthrds(LPT_NARROW_THREADS, 1, 1);
     const dim3 nblcks(nb_n < max_blcks ? nb_n : max_blcks, 1, 1);
 
