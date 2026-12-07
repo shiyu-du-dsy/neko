@@ -129,6 +129,9 @@
 #define LPT_NW_PATCHES 13
 #define LPT_NNW 14
 #define LPT_ST_PATCH_MAX (LPT_ST_NEWTON + LPT_NNW)
+/* Particles pushed out of the wall at the start of the step
+   (lpt_push_out, CUDA counter) */
+#define LPT_ST_PUSHED (LPT_ST_PATCH_MAX + 1)
 /* Broad-phase patch hint for the narrow-phase Newton guess (CUDA): the
    first leaf patch of the cache that the broad phase could not exclude,
    encoded as (facet << 8) | quadtree code at the cache depth, 0 if none.
@@ -208,6 +211,7 @@ LPT_DEV const T *pc_of(const lpt_wall_geom<T> &g, int f, int dep, int cd) {
 struct lpt_wall_cnt {
   unsigned int c[LPT_NSTATS];
   unsigned int nw[LPT_NNW] = {};
+  unsigned int pushed = 0u;
 };
 
 /* Count one surface Newton solve; hinted: started from the broad-phase
@@ -1009,6 +1013,86 @@ LPT_DEV void lpt_st_from_rst(int facet, T r, T s, T t, T &sf, T &tf) {
   tf = lpt_clamp(tf, (T) -1, (T) 1);
 }
 
+/*
+ * Start-of-step overlap repair. A particle whose start position p0 lies
+ * closer than its radius a to a candidate facet (centre less than a inside
+ * the fluid, or less than a beyond the surface) cannot be handled by the
+ * swept-sphere search, whose contacts start at the step parameter 0; it
+ * would stay in the wall. Such an overlap is left by a contact the search
+ * missed or by a restored state. The closest point X of each candidate
+ * facet whose bounding sphere is within a of p0 is found (5 x 5 seed
+ * grid, then Gauss-Newton on (s, t), clamped to the facet); it is accepted
+ * when p0 - X is along the facet normal n there (a true foot point, also
+ * on an edge shared with a neighbour). With the signed distance
+ * sd = (p0 - X) . n (outward normal, sd = -a at contact), the deepest
+ * overlap sd + a > tol over the facets moves p0 to X - (a + tol) n, the
+ * position of a resting contact as after a bounce. The swept-sphere
+ * search then runs from there, so a particle moving into the wall bounces
+ * at once. Returns whether p0 was moved.
+ */
+template<typename T>
+LPT_DEV bool lpt_push_out(const lpt_wall_geom<T> &g, int el, lpt_v3<T> &p0,
+                          T a) {
+  if (!(a > (T) 0)) return false;
+  const T eps = lpt_eps<T>();
+  T best = 0;
+  lpt_v3<T> pnew = p0;
+  for (int k = g.el_ptr[el - 1]; k < g.el_ptr[el]; k++) {
+    const int f = g.el_facets[k - 1];
+    const T *rec = fr_of(g, f);
+    const lpt_v3<T> org = fr3(g, f, LPT_FR_ORIGIN);
+    const lpt_v3<T> x0 = p0 - org;
+    if (nrm3(x0 - fr3(g, f, LPT_FR_CENTER)) > rec[LPT_FR_RADIUS] + a)
+      continue;
+    lpt_v3<T> x, xs, xt, n, ns, nt;
+    /* Seed */
+    T s = 0, t = 0, dmin = lpt_huge<T>();
+    for (int j = 0; j < 5; j++) {
+      for (int i = 0; i < 5; i++) {
+        const T si = (T) -1 + (T) 0.5 * i, tj = (T) -1 + (T) 0.5 * j;
+        lpt_eval1(g, f, si, tj, x, xs, xt);
+        const T dd = nrm3(x - x0);
+        if (dd < dmin) { dmin = dd; s = si; t = tj; }
+      }
+    }
+    /* Gauss-Newton on |X(s, t) - x0|^2, clamped to the facet */
+    for (int it = 0; it < 12; it++) {
+      lpt_eval1(g, f, s, t, x, xs, xt);
+      const lpt_v3<T> fv = x - x0;
+      const T a11 = dot3(xs, xs), a12 = dot3(xs, xt), a22 = dot3(xt, xt);
+      const T b1 = -dot3(xs, fv), b2 = -dot3(xt, fv);
+      const T det = a11 * a22 - a12 * a12;
+      if (!(det > eps * a11 * a22)) break;
+      const T ds = (b1 * a22 - b2 * a12) / det;
+      const T dt = (a11 * b2 - a12 * b1) / det;
+      const T sn = lpt_clamp(s + ds, (T) -1, (T) 1);
+      const T tn = lpt_clamp(t + dt, (T) -1, (T) 1);
+      const T step = fabs(sn - s) + fabs(tn - t);
+      s = sn;
+      t = tn;
+      if (step <= (T) 1.0e3 * eps) break;
+    }
+    if (!lpt_frame(g, f, s, t, x, xs, xt, n, false, ns, nt)) continue;
+    const lpt_v3<T> r = x0 - x;
+    const T sd = dot3(r, n);
+    if (!(fabs(sd) < a)) continue;
+    /* Foot point: p0 - X along the normal */
+    const lpt_v3<T> rt = r - sd * n;
+    if (nrm3(rt) > (T) 1.0e-3 * a) continue;
+    const T tol = (T) 16 * eps * rec[LPT_FR_SCALE];
+    const T depth = sd + a;
+    if (depth > (T) 4 * tol && depth > best) {
+      best = depth;
+      pnew = x - (a + tol) * n + org;
+    }
+  }
+  if (best > (T) 0) {
+    p0 = pnew;
+    return true;
+  }
+  return false;
+}
+
 /* lpt_wall_collide: el is 1-based; rst may be null; hint is the broad-
    phase patch hint (0: none), used for the first bounce */
 template<typename T>
@@ -1034,6 +1118,8 @@ LPT_DEV int lpt_collide(const lpt_wall_geom<T> &g, int el, lpt_v3<T> p0,
     cnt.c[LPT_ST_REACH] += 1;
 
   lpt_v3<T> q0 = p0, q1 = p1;
+  /* Repair a start position that overlaps the wall */
+  if (lpt_push_out(g, el, q0, a)) cnt.pushed += 1u;
   for (int bounce = 1; bounce <= LPT_WALL_MAX_BOUNCES + 1; bounce++) {
     const lpt_v3<T> dx = q1 - q0;
     if (!(nrm3(dx) > (T) 0)) break;

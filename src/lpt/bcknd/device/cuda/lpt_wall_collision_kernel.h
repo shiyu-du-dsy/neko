@@ -294,6 +294,7 @@ __global__ void lpt_wall_collide_kernel(
       atomicAdd(&stats[LPT_ST_NEWTON + i], cnt.nw[i]);
     }
     atomicMax(&stats[LPT_ST_PATCH_MAX], cnt.nw[LPT_NW_PATCHES]);
+    if (cnt.pushed > 0u) atomicAdd(&stats[LPT_ST_PUSHED], cnt.pushed);
   }
 }
 

@@ -117,7 +117,7 @@ module lpt_wall_geometry
   !! narrow-phase work counters (LPT_WALL_NNW, LPT_NW_* in
   !! lpt_wall_intersect.h) and the largest patch count of one particle.
   integer, public, parameter :: LPT_WALL_NNW = 14
-  integer, public, parameter :: LPT_WALL_NSTATS = 7 + LPT_WALL_NNW + 1
+  integer, public, parameter :: LPT_WALL_NSTATS = 7 + LPT_WALL_NNW + 2
   !> Largest lx supported by the device kernels.
   integer, public, parameter :: LPT_WALL_MAX_LX_DEVICE = 16
   !> Number of reals in a cached subpatch bound: bounding-sphere centre (3,
@@ -153,6 +153,11 @@ module lpt_wall_geometry
      integer :: last_nw(LPT_WALL_NNW) = 0
      !> Largest number of patches visited for one particle (last launch).
      integer :: last_patch_max = 0
+     !> Particles pushed out of the wall at the start of the step (last
+     !! launch, CUDA).
+     integer :: last_pushed = 0
+     !> Particles pushed out of the wall, accumulated over the run (CUDA).
+     integer(kind=i8) :: n_pushed = 0_i8
   end type lpt_wall_stats_t
 
   !> High-order wall facets near the local mesh partition, including copies
@@ -2101,11 +2106,14 @@ contains
     this%stats%last_bounces = this%dev_stats(7)
     this%stats%last_nw = this%dev_stats(8:7 + LPT_WALL_NNW)
     this%stats%last_patch_max = this%dev_stats(8 + LPT_WALL_NNW)
+    this%stats%last_pushed = this%dev_stats(9 + LPT_WALL_NNW)
     if (all(this%dev_stats .eq. 0)) return
     this%stats%n_unresolved = this%stats%n_unresolved + &
          int(this%dev_stats(1), i8)
     this%stats%n_reach_exceeded = this%stats%n_reach_exceeded + &
          int(this%dev_stats(2), i8)
+    this%stats%n_pushed = this%stats%n_pushed + &
+         int(this%dev_stats(9 + LPT_WALL_NNW), i8)
     this%dev_stats = 0
     call device_memcpy(this%dev_stats, this%stats_d, LPT_WALL_NSTATS, &
          HOST_TO_DEVICE, sync = .false.)

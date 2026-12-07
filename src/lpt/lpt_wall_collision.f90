@@ -301,6 +301,11 @@ contains
                     "LPT wall patches: visited ", nw(14), &
                     ", max per particle ", wall_geom%stats%last_patch_max
                call neko_log%message(log_buf)
+               write(log_buf, '(A,I0,A,I0)') &
+                    "LPT wall push-out: particles ", &
+                    wall_geom%stats%last_pushed, ", total ", &
+                    wall_geom%stats%n_pushed
+               call neko_log%message(log_buf)
              end associate
           end if
        end if
