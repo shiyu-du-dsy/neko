@@ -200,6 +200,11 @@ struct lpt_wall_geom {
   int lx;
   int nelv;
   int pc_depth;         /* subdivision depth cached in pc (0: none) */
+  /* CUDA narrow phase: warp != 0 when the 32 lanes of a warp run the same
+     particle together (lpt_eval1, lpt_eval2 split the node sums over the
+     lanes); lane is the lane index, 0 otherwise. Only lane 0 writes. */
+  int warp = 0;
+  int lane = 0;
 };
 
 /* Number of cached subpatches per facet for a cache depth */
@@ -306,11 +311,92 @@ LPT_DEV lpt_v3<T> xf_node(const lpt_wall_geom<T> &g, int f, int a, int b) {
   return mk3(g.xf[i], g.xf[i + 1], g.xf[i + 2]);
 }
 
+#if defined(__CUDA_ARCH__)
+/* Lagrange basis polynomial j of the nodes zg and its first two
+   derivatives at xi, l[0..2], from the running product over the other
+   nodes (O(lx), one division) */
+template<typename T>
+LPT_DEV void lpt_lagrange(double xi, const T *zg, int lx, int j,
+                          double l[3]) {
+  const double zj = (double) zg[j];
+  double p = 1.0, p1 = 0.0, p2 = 0.0, w = 1.0;
+  for (int k = 0; k < lx; k++) {
+    if (k == j) continue;
+    const double zk = (double) zg[k];
+    const double f = xi - zk;
+    p2 = p2 * f + 2.0 * p1;
+    p1 = p1 * f + p;
+    p = p * f;
+    w = w * (zj - zk);
+  }
+  const double iw = 1.0 / w;
+  l[0] = p * iw;
+  l[1] = p1 * iw;
+  l[2] = p2 * iw;
+}
+
+/* Sum over the 32 lanes of a warp (butterfly). Each step adds the same two
+   values on both partner lanes, so every lane ends with the bitwise same
+   sum and the lanes keep taking the same branches. */
+template<typename T>
+LPT_DEV T lpt_warp_sum(T v) {
+  for (int m = 16; m >= 1; m >>= 1)
+    v += __shfl_xor_sync(0xffffffffu, v, m);
+  return v;
+}
+
+/* Warp-cooperative lpt_eval1 (M = 1: x, xs, xt) and lpt_eval2 (M = 2: also
+   xss, xst, xtt): the lx * lx nodes are split over the lanes, each lane
+   computes the weights of its own nodes, the partial sums are reduced over
+   the warp. All 32 lanes must call it with the same arguments. */
+template<typename T, int M>
+LPT_DEV void lpt_eval_warp(const lpt_wall_geom<T> &g, int f, T s, T t,
+                           lpt_v3<T> out[3 * M]) {
+  constexpr int NO = 3 * M;
+  T acc[3 * NO];
+  for (int i = 0; i < 3 * NO; i++) acc[i] = (T) 0;
+  const int nn = g.lx * g.lx;
+  for (int idx = g.lane; idx < nn; idx += 32) {
+    const int a = idx % g.lx;
+    const int b = idx / g.lx;
+    double ls[3], lt[3];
+    lpt_lagrange<T>((double) s, g.zg, g.lx, a, ls);
+    lpt_lagrange<T>((double) t, g.zg, g.lx, b, lt);
+    const lpt_v3<T> pn = xf_node(g, f, a + 1, b + 1);
+    T w[NO];
+    w[0] = (T) (ls[0] * lt[0]);
+    w[1] = (T) (ls[1] * lt[0]);
+    w[2] = (T) (ls[0] * lt[1]);
+    if (M == 2) {
+      w[3 % NO] = (T) (ls[2] * lt[0]);
+      w[4 % NO] = (T) (ls[1] * lt[1]);
+      w[5 % NO] = (T) (ls[0] * lt[2]);
+    }
+    for (int o = 0; o < NO; o++) {
+      acc[3 * o] += w[o] * pn.x;
+      acc[3 * o + 1] += w[o] * pn.y;
+      acc[3 * o + 2] += w[o] * pn.z;
+    }
+  }
+  for (int i = 0; i < 3 * NO; i++) acc[i] = lpt_warp_sum(acc[i]);
+  for (int o = 0; o < NO; o++)
+    out[o] = mk3(acc[3 * o], acc[3 * o + 1], acc[3 * o + 2]);
+}
+#endif
+
 /* eval_local / eval_nodes */
 template<typename T>
 LPT_DEV void lpt_eval2(const lpt_wall_geom<T> &g, int f, T s, T t,
                        lpt_v3<T> &x, lpt_v3<T> &xs, lpt_v3<T> &xt,
                        lpt_v3<T> &xss, lpt_v3<T> &xst, lpt_v3<T> &xtt) {
+#if defined(__CUDA_ARCH__)
+  if (g.warp) {
+    lpt_v3<T> o[6];
+    lpt_eval_warp<T, 2>(g, f, s, t, o);
+    x = o[0]; xs = o[1]; xt = o[2]; xss = o[3]; xst = o[4]; xtt = o[5];
+    return;
+  }
+#endif
   double cs[LPT_WALL_MAX_LX][3], ct[LPT_WALL_MAX_LX][3];
   lpt_fd_weights<T>(s, g.zg, g.lx, 2, cs);
   lpt_fd_weights<T>(t, g.zg, g.lx, 2, ct);
@@ -337,6 +423,14 @@ LPT_DEV void lpt_eval2(const lpt_wall_geom<T> &g, int f, T s, T t,
 template<typename T>
 LPT_DEV void lpt_eval1(const lpt_wall_geom<T> &g, int f, T s, T t,
                        lpt_v3<T> &x, lpt_v3<T> &xs, lpt_v3<T> &xt) {
+#if defined(__CUDA_ARCH__)
+  if (g.warp) {
+    lpt_v3<T> o[3];
+    lpt_eval_warp<T, 1>(g, f, s, t, o);
+    x = o[0]; xs = o[1]; xt = o[2];
+    return;
+  }
+#endif
   double cs[LPT_WALL_MAX_LX][3], ct[LPT_WALL_MAX_LX][3];
   lpt_fd_weights<T>(s, g.zg, g.lx, 1, cs);
   lpt_fd_weights<T>(t, g.zg, g.lx, 1, ct);
@@ -1273,6 +1367,12 @@ LPT_DEV int lpt_wall_collide_particle(
                                  (T) 0.5 * d[p], e_n, normals,
                                  rst != 0 ? rst + 3 * (size_t) p : (const T *) 0,
                                  cnt, count_reach, hint);
+  /* Warp-cooperative: every lane has read the particle and computed the
+     same result; lane 0 writes it */
+#if defined(__CUDA_ARCH__)
+  if (g.warp) __syncwarp();
+#endif
+  if (g.lane != 0) return n_hits;
   x[p] = p1.x;
   y[p] = p1.y;
   z[p] = p1.z;

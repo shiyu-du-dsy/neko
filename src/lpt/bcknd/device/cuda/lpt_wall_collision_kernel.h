@@ -52,12 +52,14 @@
 
 #define LPT_BROAD_THREADS 256
 #define LPT_NARROW_THREADS 128
-/* Narrow phase with one particle per warp (lane 0 works): the kept
-   particles are contiguous in the compacted list and their collision
-   searches diverge, so with one particle per thread a warp runs its ~32
-   particles one after the other on a single SM. One particle per warp
-   spreads them over the device; the kernel time becomes that of the
-   slowest particle. 0: one particle per thread. */
+/* Narrow phase with one particle per warp: the kept particles are
+   contiguous in the compacted list and their collision searches diverge,
+   so with one particle per thread a warp runs its ~32 particles one after
+   the other on a single SM. One particle per warp spreads them over the
+   device, and the 32 lanes run the same search together: every surface
+   evaluation splits its lx * lx node sum over the lanes (lpt_eval_warp),
+   the rest is computed identically on every lane, lane 0 writes the
+   particle and the counters. 0: one particle per thread. */
 #ifndef LPT_NARROW_PER_WARP
 #define LPT_NARROW_PER_WARP 1
 #endif
@@ -241,16 +243,19 @@ __global__ void lpt_wall_collide_kernel(
     unsigned int * __restrict__ stats) {
 
 #if LPT_NARROW_PER_WARP
-  /* No warp-level operations below, so idle lanes may leave */
-  if (threadIdx.x % warpSize != 0) return;
+  /* The whole warp stays: the loop below is uniform over it */
+  const int lane = threadIdx.x % warpSize;
   const int idx = (blockIdx.x * blockDim.x + threadIdx.x) / warpSize;
   const int str = (blockDim.x * gridDim.x) / warpSize;
 #else
+  const int lane = 0;
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   const int str = blockDim.x * gridDim.x;
 #endif
 
   lpt_wall_geom<T> g;
+  g.warp = LPT_NARROW_PER_WARP;
+  g.lane = lane;
   g.xf = xf;
   g.fr = fr;
   g.fi = fi;
@@ -279,6 +284,8 @@ __global__ void lpt_wall_collide_kernel(
                                    acc_ylaglag, acc_zlaglag, u_old, v_old,
                                    w_old, acc_x, acc_y, acc_z, lag_len, e_n,
                                    cnt, false, hints[j]);
+    /* Counters: lane 0 only, the other lanes counted the same */
+    if (lane != 0) continue;
     if (nh > 0) {
       atomicAdd(&stats[LPT_ST_HITS], 1u);
       atomicAdd(&stats[LPT_ST_BOUNCES], (unsigned int) nh);
