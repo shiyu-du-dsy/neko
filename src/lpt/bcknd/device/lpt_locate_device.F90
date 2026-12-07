@@ -35,7 +35,7 @@
 !! Native on CUDA; on other backends LPT_LOCATE_DEVICE_NATIVE is false and
 !! LPT keeps its host-orchestrated location path.
 module lpt_locate_device
-  use num_types, only : rp, dp
+  use num_types, only : rp, dp, xp, c_xp
   use utils, only : neko_error
   use device, only : glb_cmd_queue
   use, intrinsic :: iso_c_binding, only : c_ptr, c_int, c_double, c_size_t
@@ -84,13 +84,51 @@ module lpt_locate_device
        type(c_ptr), value :: idx, el_sub, rst_sub, el, rst, strm
        integer(c_int), value :: m
      end subroutine cuda_lpt_locate_scatter
+
+     integer(c_size_t) function cuda_lpt_fb_scan_bytes(m) &
+          bind(c, name = 'cuda_lpt_fb_scan_bytes')
+       use, intrinsic :: iso_c_binding
+       integer(c_int), value :: m
+     end function cuda_lpt_fb_scan_bytes
+
+     subroutine cuda_lpt_fb_count(idx, x, y, z, el_map_offset, min_x, &
+          min_y, min_z, x_res, y_res, z_res, n_boxes, m, box, off, temp, &
+          bytes, ctr, strm) bind(c, name = 'cuda_lpt_fb_count')
+       use, intrinsic :: iso_c_binding
+       import :: c_xp
+       type(c_ptr), value :: idx, x, y, z, el_map_offset, box, off, temp
+       type(c_ptr), value :: ctr, strm
+       real(c_xp), intent(in) :: min_x, min_y, min_z, x_res, y_res, z_res
+       integer(c_int), value :: n_boxes, m
+       integer(c_size_t), value :: bytes
+     end subroutine cuda_lpt_fb_count
+
+     subroutine cuda_lpt_fb_fill(idx, x, y, z, box, off, el_map_offset, &
+          el_map_data, m, cand, cx, cy, cz, crst, strm) &
+          bind(c, name = 'cuda_lpt_fb_fill')
+       use, intrinsic :: iso_c_binding
+       type(c_ptr), value :: idx, x, y, z, box, off, el_map_offset
+       type(c_ptr), value :: el_map_data, cand, cx, cy, cz, crst, strm
+       integer(c_int), value :: m
+     end subroutine cuda_lpt_fb_fill
+
+     subroutine cuda_lpt_fb_select(idx, x, y, z, off, cand, crst, cresx, &
+          cresy, cresz, padding, tol, m, el, rst, unres, nunres, strm) &
+          bind(c, name = 'cuda_lpt_fb_select')
+       use, intrinsic :: iso_c_binding
+       type(c_ptr), value :: idx, x, y, z, off, cand, crst, cresx, cresy
+       type(c_ptr), value :: cresz, el, rst, unres, nunres, strm
+       real(c_double), value :: padding, tol
+       integer(c_int), value :: m
+     end subroutine cuda_lpt_fb_select
   end interface
 #else
   logical, public, parameter :: LPT_LOCATE_DEVICE_NATIVE = .false.
 #endif
 
   public :: lpt_locate_prepare, lpt_locate_validate, &
-       lpt_locate_select_bytes, lpt_locate_select, lpt_locate_scatter
+       lpt_locate_select_bytes, lpt_locate_select, lpt_locate_scatter, &
+       lpt_fb_scan_bytes, lpt_fb_count, lpt_fb_fill, lpt_fb_select
 
 contains
 
@@ -166,5 +204,74 @@ contains
     call neko_error('lpt_locate_scatter: no native device implementation')
 #endif
   end subroutine lpt_locate_scatter
+
+  !> Bytes of temporary device storage of the candidate-count scan.
+  function lpt_fb_scan_bytes(m) result(bytes)
+    integer, intent(in) :: m
+    integer(c_size_t) :: bytes
+#ifdef HAVE_CUDA
+    bytes = cuda_lpt_fb_scan_bytes(m)
+#else
+    bytes = 0
+    call neko_error('lpt_fb_scan_bytes: no native device implementation')
+#endif
+  end function lpt_fb_scan_bytes
+
+  !> Device element search, step 1: Cartesian box and candidate offsets
+  !! off(0:m) of the failed points idx(1:m); ctr(1) receives the total
+  !! number of candidates and ctr(2) is cleared.
+  subroutine lpt_fb_count(idx_d, x_d, y_d, z_d, el_map_offset_d, min_x, &
+       min_y, min_z, x_res, y_res, z_res, n_boxes, m, box_d, off_d, &
+       temp_d, bytes, ctr_d)
+    type(c_ptr), intent(in) :: idx_d, x_d, y_d, z_d, el_map_offset_d
+    type(c_ptr), intent(in) :: box_d, off_d, temp_d, ctr_d
+    real(kind=xp), intent(in) :: min_x, min_y, min_z, x_res, y_res, z_res
+    integer, intent(in) :: n_boxes, m
+    integer(c_size_t), intent(in) :: bytes
+#ifdef HAVE_CUDA
+    call cuda_lpt_fb_count(idx_d, x_d, y_d, z_d, el_map_offset_d, min_x, &
+         min_y, min_z, x_res, y_res, z_res, n_boxes, m, box_d, off_d, &
+         temp_d, bytes, ctr_d, glb_cmd_queue)
+#else
+    call neko_error('lpt_fb_count: no native device implementation')
+#endif
+  end subroutine lpt_fb_count
+
+  !> Device element search, step 2: candidates, their point coordinates and
+  !! the initial guess (element centre).
+  subroutine lpt_fb_fill(idx_d, x_d, y_d, z_d, box_d, off_d, &
+       el_map_offset_d, el_map_data_d, m, cand_d, cx_d, cy_d, cz_d, crst_d)
+    type(c_ptr), intent(in) :: idx_d, x_d, y_d, z_d, box_d, off_d
+    type(c_ptr), intent(in) :: el_map_offset_d, el_map_data_d
+    type(c_ptr), intent(in) :: cand_d, cx_d, cy_d, cz_d, crst_d
+    integer, intent(in) :: m
+#ifdef HAVE_CUDA
+    call cuda_lpt_fb_fill(idx_d, x_d, y_d, z_d, box_d, off_d, &
+         el_map_offset_d, el_map_data_d, m, cand_d, cx_d, cy_d, cz_d, &
+         crst_d, glb_cmd_queue)
+#else
+    call neko_error('lpt_fb_fill: no native device implementation')
+#endif
+  end subroutine lpt_fb_fill
+
+  !> Device element search, step 4 (after the Newton iteration): best
+  !! candidate, acceptance and merge into el / rst; the rejected particles
+  !! are listed in unres (1-based) and counted in nunres (zero on entry).
+  subroutine lpt_fb_select(idx_d, x_d, y_d, z_d, off_d, cand_d, crst_d, &
+       cresx_d, cresy_d, cresz_d, padding, tol, m, el_d, rst_d, unres_d, &
+       nunres_d)
+    type(c_ptr), intent(in) :: idx_d, x_d, y_d, z_d, off_d, cand_d, crst_d
+    type(c_ptr), intent(in) :: cresx_d, cresy_d, cresz_d, el_d, rst_d
+    type(c_ptr), intent(in) :: unres_d, nunres_d
+    real(kind=dp), intent(in) :: padding, tol
+    integer, intent(in) :: m
+#ifdef HAVE_CUDA
+    call cuda_lpt_fb_select(idx_d, x_d, y_d, z_d, off_d, cand_d, crst_d, &
+         cresx_d, cresy_d, cresz_d, padding, tol, m, el_d, rst_d, unres_d, &
+         nunres_d, glb_cmd_queue)
+#else
+    call neko_error('lpt_fb_select: no native device implementation')
+#endif
+  end subroutine lpt_fb_select
 
 end module lpt_locate_device

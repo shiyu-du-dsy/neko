@@ -46,7 +46,9 @@ module lpt_migrate
        device_masked_scatter_copy_0
   use lpt_locate_device, only : LPT_LOCATE_DEVICE_NATIVE, &
        lpt_locate_prepare, lpt_locate_validate, lpt_locate_select_bytes, &
-       lpt_locate_select, lpt_locate_scatter
+       lpt_locate_select, lpt_locate_scatter, lpt_fb_scan_bytes, &
+       lpt_fb_count, lpt_fb_fill, lpt_fb_select
+  use cartesian_el_finder, only : cartesian_el_finder_t
   use neko_config, only : NEKO_BCKND_DEVICE
   use stack, only : stack_i4_t
   use logger, only : neko_log, LOG_SIZE
@@ -132,10 +134,27 @@ module lpt_migrate
      real(kind=rp), allocatable :: rst_acc(:,:)
      type(c_ptr) :: idx_acc_d = C_NULL_PTR, el_acc_d = C_NULL_PTR
      type(c_ptr) :: rst_acc_d = C_NULL_PTR
+     !> Device element search of the failed subset (CUDA, Cartesian
+     !! element finder): per failed point (capacity cap_g) the Cartesian
+     !! box, the candidate offsets (cap_g + 1), the list of unresolved
+     !! particles and the scan storage; [total candidates, unresolved]
+     !! counters; per candidate (capacity cap_c) the element, the point
+     !! coordinates, the reference coordinates and the residuals.
+     integer :: cap_g = 0, cap_c = 0
+     type(c_ptr) :: fb_box_d = C_NULL_PTR, fb_off_d = C_NULL_PTR
+     type(c_ptr) :: fb_unres_d = C_NULL_PTR, fb_ctr_d = C_NULL_PTR
+     type(c_ptr) :: fb_temp_d = C_NULL_PTR
+     integer(c_size_t) :: fb_temp_bytes = 0
+     type(c_ptr) :: fb_cand_d = C_NULL_PTR, fb_cx_d = C_NULL_PTR
+     type(c_ptr) :: fb_cy_d = C_NULL_PTR, fb_cz_d = C_NULL_PTR
+     type(c_ptr) :: fb_rst_d = C_NULL_PTR, fb_resx_d = C_NULL_PTR
+     type(c_ptr) :: fb_resy_d = C_NULL_PTR, fb_resz_d = C_NULL_PTR
      integer :: n_allocs = 0
    contains
      procedure, pass(this) :: reserve => locate_ws_reserve
      procedure, pass(this) :: reserve_fail => locate_ws_reserve_fail
+     procedure, pass(this) :: reserve_fb_points => locate_ws_reserve_fb_points
+     procedure, pass(this) :: reserve_fb_cands => locate_ws_reserve_fb_cands
      procedure, pass(this) :: free => locate_ws_free
   end type lpt_locate_ws_t
 
@@ -923,6 +942,7 @@ contains
     class(lpt_locate_ws_t), intent(inout) :: this
     call free_ptrs(this)
     call free_fail(this)
+    call free_fb(this)
     if (allocated(this%idx_h)) deallocate(this%idx_h)
     this%cap = 0
     this%n = 0
@@ -947,6 +967,84 @@ contains
     if (c_associated(this%temp_d)) call device_free(this%temp_d)
     this%temp_bytes = 0
   end subroutine free_ptrs
+
+  !> Grow the device element-search buffers to m failed points.
+  subroutine locate_ws_reserve_fb_points(this, m)
+    class(lpt_locate_ws_t), intent(inout) :: this
+    integer, intent(in) :: m
+    integer :: cap
+    integer(c_size_t) :: ib
+
+    if (m .le. this%cap_g) return
+    cap = max(m + m / 4, 1)
+    call device_sync()
+    if (c_associated(this%fb_box_d)) call device_free(this%fb_box_d)
+    if (c_associated(this%fb_off_d)) call device_free(this%fb_off_d)
+    if (c_associated(this%fb_unres_d)) call device_free(this%fb_unres_d)
+    if (c_associated(this%fb_ctr_d)) call device_free(this%fb_ctr_d)
+    if (c_associated(this%fb_temp_d)) call device_free(this%fb_temp_d)
+    ib = c_sizeof(cap)
+    call device_alloc(this%fb_box_d, int(cap, c_size_t) * ib)
+    call device_alloc(this%fb_off_d, int(cap + 1, c_size_t) * ib)
+    call device_alloc(this%fb_unres_d, int(cap, c_size_t) * ib)
+    call device_alloc(this%fb_ctr_d, 2_c_size_t * ib)
+    this%fb_temp_bytes = max(lpt_fb_scan_bytes(cap), 1_c_size_t)
+    call device_alloc(this%fb_temp_d, this%fb_temp_bytes)
+    this%cap_g = cap
+    this%n_allocs = this%n_allocs + 1
+  end subroutine locate_ws_reserve_fb_points
+
+  !> Grow the device element-search buffers to nc candidates.
+  subroutine locate_ws_reserve_fb_cands(this, nc)
+    class(lpt_locate_ws_t), intent(inout) :: this
+    integer, intent(in) :: nc
+    integer :: cap
+    integer(c_size_t) :: ib, rb
+
+    if (nc .le. this%cap_c) return
+    cap = max(nc + nc / 4, 1)
+    call device_sync()
+    call free_fb_cands(this)
+    ib = c_sizeof(cap)
+    rb = c_sizeof(0.0_rp)
+    call device_alloc(this%fb_cand_d, int(cap, c_size_t) * ib)
+    call device_alloc(this%fb_cx_d, int(cap, c_size_t) * rb)
+    call device_alloc(this%fb_cy_d, int(cap, c_size_t) * rb)
+    call device_alloc(this%fb_cz_d, int(cap, c_size_t) * rb)
+    call device_alloc(this%fb_rst_d, 3_c_size_t * int(cap, c_size_t) * rb)
+    call device_alloc(this%fb_resx_d, int(cap, c_size_t) * rb)
+    call device_alloc(this%fb_resy_d, int(cap, c_size_t) * rb)
+    call device_alloc(this%fb_resz_d, int(cap, c_size_t) * rb)
+    this%cap_c = cap
+    this%n_allocs = this%n_allocs + 1
+  end subroutine locate_ws_reserve_fb_cands
+
+  subroutine free_fb_cands(this)
+    type(lpt_locate_ws_t), intent(inout) :: this
+    if (c_associated(this%fb_cand_d)) call device_free(this%fb_cand_d)
+    if (c_associated(this%fb_cx_d)) call device_free(this%fb_cx_d)
+    if (c_associated(this%fb_cy_d)) call device_free(this%fb_cy_d)
+    if (c_associated(this%fb_cz_d)) call device_free(this%fb_cz_d)
+    if (c_associated(this%fb_rst_d)) call device_free(this%fb_rst_d)
+    if (c_associated(this%fb_resx_d)) call device_free(this%fb_resx_d)
+    if (c_associated(this%fb_resy_d)) call device_free(this%fb_resy_d)
+    if (c_associated(this%fb_resz_d)) call device_free(this%fb_resz_d)
+    this%cap_c = 0
+  end subroutine free_fb_cands
+
+  subroutine free_fb(this)
+    type(lpt_locate_ws_t), intent(inout) :: this
+    if (this%cap_g .eq. 0 .and. this%cap_c .eq. 0) return
+    call device_sync()
+    if (c_associated(this%fb_box_d)) call device_free(this%fb_box_d)
+    if (c_associated(this%fb_off_d)) call device_free(this%fb_off_d)
+    if (c_associated(this%fb_unres_d)) call device_free(this%fb_unres_d)
+    if (c_associated(this%fb_ctr_d)) call device_free(this%fb_ctr_d)
+    if (c_associated(this%fb_temp_d)) call device_free(this%fb_temp_d)
+    this%fb_temp_bytes = 0
+    this%cap_g = 0
+    call free_fb_cands(this)
+  end subroutine free_fb
 
   subroutine free_fail(this)
     type(lpt_locate_ws_t), intent(inout) :: this
@@ -989,7 +1087,7 @@ contains
     logical, intent(out) :: finalized
     integer :: cnt(5), stats(2)
     integer :: n, m, k, n_acc, n_unres, n_solves, ierr, u_glob(1)
-    logical :: use_cache
+    logical :: use_cache, fb_dev
     real(kind=dp) :: lim_pad, lim, tol
     real(kind=xp) :: thr
     real(kind=rp), allocatable :: xyz_s(:,:), rst_s(:,:), res_s(:,:)
@@ -1058,7 +1156,17 @@ contains
       n_unres = 0
       n_solves = 0
       allocate(unres(m))
-      if (m .gt. 0) then
+      fb_dev = .false.
+      if (m .gt. 0 .and. LPT_LOCATE_DEVICE_NATIVE) then
+         ! Device-resident element search (Cartesian element finder)
+         select type (ef => gi%el_finder)
+         type is (cartesian_el_finder_t)
+            fb_dev = .true.
+            call locate_fallback_device(dws, gi, ef, x%x_d, y%x_d, z%x_d, &
+                 m, n_unres, n_solves, unres)
+         end select
+      end if
+      if (m .gt. 0 .and. .not. fb_dev) then
          call dws%reserve_fail(m)
          call device_masked_gather_copy_0(dws%st_x%x_d, x%x_d, dws%idx_d, &
               n, m)
@@ -1177,6 +1285,60 @@ contains
       deallocate(unres)
     end associate
   end subroutine locate_device
+
+  !> Device-resident element search of the m particles that failed the
+  !! previous-element location (CUDA, Cartesian element finder), the
+  !! device counterpart of find_local_points (fast) followed by the
+  !! acceptance of locate_device: the candidates of each failed particle
+  !! are the elements of its Cartesian box (same candidates and order),
+  !! the Newton iteration starts from the element centre in each of them,
+  !! the best candidate is chosen with rst_cmp and accepted if inside the
+  !! padded reference box with |res| <= tol max(1, |x|). Accepted results
+  !! are written into dws%el_d / dws%rst_d on the device. Only two counters
+  !! (and the list of unresolved particles, if any) reach the host.
+  !! @param n_unres Number of particles not accepted, listed in unres.
+  !! @param n_cand Number of candidate solves.
+  subroutine locate_fallback_device(dws, gi, ef, x_d, y_d, z_d, m, &
+       n_unres, n_cand, unres)
+    type(lpt_locate_ws_t), intent(inout) :: dws
+    type(global_interpolation_t), intent(inout) :: gi
+    type(cartesian_el_finder_t), intent(inout) :: ef
+    type(c_ptr), intent(in) :: x_d, y_d, z_d
+    integer, intent(in) :: m
+    integer, intent(out) :: n_unres, n_cand
+    integer, intent(inout) :: unres(:)
+    integer :: ctr(2)
+
+    n_unres = 0
+    n_cand = 0
+    call dws%reserve_fb_points(m)
+    call lpt_fb_count(dws%idx_d, x_d, y_d, z_d, ef%el_map_offset_d, &
+         ef%min_x, ef%min_y, ef%min_z, ef%x_res, ef%y_res, ef%z_res, &
+         ef%n_boxes, m, dws%fb_box_d, dws%fb_off_d, dws%fb_temp_d, &
+         dws%fb_temp_bytes, dws%fb_ctr_d)
+    call device_memcpy(ctr, dws%fb_ctr_d, 2, DEVICE_TO_HOST, .true.)
+    n_cand = ctr(1)
+    if (n_cand .gt. 0) then
+       call dws%reserve_fb_cands(n_cand)
+       call lpt_fb_fill(dws%idx_d, x_d, y_d, z_d, dws%fb_box_d, &
+            dws%fb_off_d, ef%el_map_offset_d, ef%el_map_data_d, m, &
+            dws%fb_cand_d, dws%fb_cx_d, dws%fb_cy_d, dws%fb_cz_d, &
+            dws%fb_rst_d)
+       call gi%rst_finder%find_from_guess_device(dws%fb_rst_d, &
+            dws%fb_cx_d, dws%fb_cy_d, dws%fb_cz_d, dws%fb_cand_d, n_cand, &
+            dws%fb_resx_d, dws%fb_resy_d, dws%fb_resz_d, looped = .true.)
+    end if
+    call lpt_fb_select(dws%idx_d, x_d, y_d, z_d, dws%fb_off_d, &
+         dws%fb_cand_d, dws%fb_rst_d, dws%fb_resx_d, dws%fb_resy_d, &
+         dws%fb_resz_d, gi%padding, gi%tolerance, m, dws%el_d, dws%rst_d, &
+         dws%fb_unres_d, dws%fb_ctr_d)
+    call device_memcpy(ctr, dws%fb_ctr_d, 2, DEVICE_TO_HOST, .true.)
+    n_unres = ctr(2)
+    if (n_unres .gt. 0) then
+       call device_memcpy(unres, dws%fb_unres_d, n_unres, DEVICE_TO_HOST, &
+            .true.)
+    end if
+  end subroutine locate_fallback_device
 
   !> Refill the device location cache from the host location data after a
   !! host-path step (migration): the local order of the interpolation data
