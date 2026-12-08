@@ -410,9 +410,11 @@ neko_fortran_SOURCES = \
 	simulation_components/lambda2.f90\
 	lpt/bcknd/cpu/lpt_periodic_bc_cpu.f90\
 	lpt/bcknd/cpu/lpt_wall_collision_cpu.f90\
+	lpt/bcknd/cpu/lpt_flat_wall_collision_cpu.f90\
 	lpt/bcknd/device/lpt_periodic_bc_device.F90\
 	lpt/bcknd/device/lpt_locate_device.F90\
 	lpt/bcknd/device/lpt_wall_collision_device.F90\
+	lpt/bcknd/device/lpt_flat_wall_collision_device.F90\
 	lpt/lpt_periodic_bc.f90\
 	lpt/lpt_output.f90\
 	lpt/lpt.f90\
@@ -611,6 +613,7 @@ libneko_la_SOURCES += \
 	filter/bcknd/device/hip/mappings.hip\
 	lpt/bcknd/device/hip/lpt_periodic_bc.hip\
 	lpt/bcknd/device/hip/lpt_wall_collision.hip\
+	lpt/bcknd/device/hip/lpt_flat_wall_collision.hip\
 	source_terms/bcknd/device/hip/gradient_jump_penalty.hip\
 	les/bcknd/device/hip/sigma_nut.hip\
 	les/bcknd/device/hip/vreman_nut.hip\
@@ -692,6 +695,7 @@ libneko_la_SOURCES += \
 	lpt/bcknd/device/cuda/lpt_periodic_bc.cu\
 	lpt/bcknd/device/cuda/lpt_locate.cu\
 	lpt/bcknd/device/cuda/lpt_wall_collision.cu\
+	lpt/bcknd/device/cuda/lpt_flat_wall_collision.cu\
 	source_terms/bcknd/device/cuda/gradient_jump_penalty.cu\
 	les/bcknd/device/cuda/sigma_nut.cu\
 	les/bcknd/device/cuda/vreman_nut.cu\
@@ -1197,6 +1201,7 @@ EXTRA_DIST = \
 	sem/bcknd/device/cuda/local_interpolation_weights.h\
 	lpt/bcknd/device/cuda/lpt_periodic_bc_kernel.h\
 	lpt/bcknd/device/cuda/lpt_wall_collision_kernel.h\
+	lpt/bcknd/device/cuda/lpt_flat_wall_collision_kernel.h\
 	lpt/bcknd/device/lpt_wall_intersect.h\
 	les/bcknd/device/cuda/sigma_nut_kernel.h\
 	les/bcknd/device/cuda/vreman_nut_kernel.h\
@@ -1276,6 +1281,7 @@ EXTRA_DIST = \
 	sem/bcknd/device/hip/local_interpolation_weights.h\
 	lpt/bcknd/device/hip/lpt_periodic_bc_kernel.h\
 	lpt/bcknd/device/hip/lpt_wall_collision_kernel.h\
+	lpt/bcknd/device/hip/lpt_flat_wall_collision_kernel.h\
 	les/bcknd/device/hip/sigma_nut_kernel.h\
 	les/bcknd/device/hip/vreman_nut_kernel.h\
 	les/bcknd/device/hip/smagorinsky_nut_kernel.h\
