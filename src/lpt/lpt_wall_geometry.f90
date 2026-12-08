@@ -1345,9 +1345,12 @@ contains
              call accept_root(st, al, nrm, valid)
           end if
           if (.not. valid .and. .not. graph .and. &
-               dep .eq. PATCH_MAX_DEPTH) then
+               dep .eq. PATCH_MAX_DEPTH .and. &
+               status .ne. NEWTON_OUTSIDE) then
              ! Several roots possible (e.g. the contact point of a previous
-             ! bounce and the next contact): retry from the far end.
+             ! bounce and the next contact): retry from the far end. Not
+             ! after a solve that left the search region: the root it was
+             ! heading for lies outside this patch or this step.
              call newton_intersect(this, f, x0, dx, a, box, [sm, tm], a_out, &
                   a .gt. 0.0_rp, st, al, nrm, iters, status)
              if (status .eq. NEWTON_CONVERGED) then

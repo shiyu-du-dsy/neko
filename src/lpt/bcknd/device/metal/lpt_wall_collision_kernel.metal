@@ -769,7 +769,10 @@ LPT_INLINE void lw_facet_intersect(lw_geom g, int f, real3 x0g, real3 dx,
       if (status == LPT_NEWTON_CONVERGED)
         valid = lw_accept(s, t, al, nrm, dx, tol_st, tol_al, alpha, found,
                           nc);
-      if (!valid && !graph && dep == LPT_PATCH_MAX_DEPTH) {
+      /* Retry from the far end (several roots possible), but not after a
+         solve that left the search region (lpt_wall_facet_intersect) */
+      if (!valid && !graph && dep == LPT_PATCH_MAX_DEPTH &&
+          status != LPT_NEWTON_OUTSIDE) {
         status = lw_newton(g, f, x0, dx, a, box, sm, tm, a_out, a > 0.0f,
                            &s, &t, &al, &nrm, &iters);
         if (status == LPT_NEWTON_CONVERGED)

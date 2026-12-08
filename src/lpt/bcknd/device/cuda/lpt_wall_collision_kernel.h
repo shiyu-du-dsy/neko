@@ -230,7 +230,8 @@ __global__ void lpt_wall_collide_kernel(
     const T e_n,
     const int * __restrict__ ids,
     const int * __restrict__ hints,
-    unsigned int * __restrict__ ncand) {
+    unsigned int * __restrict__ ncand,
+    lpt_wall_diag * __restrict__ diag) {
 
 #if LPT_NARROW_PER_WARP
   /* The whole warp stays: the loop below is uniform over it */
@@ -262,6 +263,14 @@ __global__ void lpt_wall_collide_kernel(
   const int m = (int) *ncand;
   for (int j = idx; j < m; j += str) {
     const int p = ids[j];
+#if LPT_WALL_DIAG
+    /* Work counters of this particle (diagnostic), see LPT_WALL_DIAG */
+    lpt_wall_diag rec;
+    for (int i = 0; i < LPT_DG_N; i++) rec.c[i] = 0u;
+    g.dg = diag ? &rec : nullptr;
+    unsigned long long t0;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+#endif
     lpt_wall_collide_particle<T>(g, p, el_list, rst, x_old, y_old, z_old,
                                  x, y, z, d, u, v, w, u_lag, v_lag, w_lag,
                                  u_laglag, v_laglag, w_laglag, acc_xlag,
@@ -269,6 +278,17 @@ __global__ void lpt_wall_collide_kernel(
                                  acc_ylaglag, acc_zlaglag, u_old, v_old,
                                  w_old, acc_x, acc_y, acc_z, lag_len, e_n,
                                  hints[j]);
+#if LPT_WALL_DIAG
+    if (diag && lane == 0) {
+      unsigned long long t1;
+      asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t1));
+      const unsigned long long dt = t1 - t0;
+      rec.c[LPT_DG_TIME_NS] =
+        (unsigned int) (dt < 0xffffffffull ? dt : 0xffffffffull);
+      rec.c[LPT_DG_PARTICLE] = (unsigned int) p;
+      diag[j] = rec;
+    }
+#endif
   }
 }
 
