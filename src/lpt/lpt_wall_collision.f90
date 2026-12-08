@@ -37,7 +37,7 @@ submodule (lpt) lpt_wall_collision
   use lpt_wall_collision_device, only : lpt_wall_collide_device
   use lpt_wall_geometry, only : LPT_WALL_RESTITUTION
   use device, only : HOST_TO_DEVICE, device_map, device_memcpy, &
-       device_deassociate, device_free, device_sync
+       device_deassociate, device_free
   use, intrinsic :: iso_c_binding, only : c_ptr, C_NULL_PTR, c_associated
   implicit none
 
@@ -126,7 +126,8 @@ contains
       ! what they read: the periodic wrap copies the coordinates for the
       ! host point location, migration packs from the device data, and
       ! output and checkpointing synchronise all particle vectors. The
-      ! launch is asynchronous; the staging path below waits for the device
+      ! launch is asynchronous here; lpt_preprocess synchronises the device
+      ! before the fluid step. The staging path below also waits for the device
       ! before its buffers are released.
 
       ! LPT device location pipeline: the start-of-step locations are

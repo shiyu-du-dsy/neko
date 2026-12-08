@@ -67,7 +67,7 @@ module lpt
   use csv_file, only : csv_file_t
   use vector, only : vector_t, vector_ptr_t
   use particles, only : particles_t
-  use device, only : DEVICE_TO_HOST
+  use device, only : DEVICE_TO_HOST, device_sync
   use checkpoint_payload, only : checkpoint_payload_t, checkpoint_hook_t, &
        checkpoint_array_t, checkpoint_array_ptr_t
   use profiler, only : profiler_start_region, profiler_end_region
@@ -779,9 +779,14 @@ contains
          this%history_len = min(this%history_len + 1, this%lag_len)
       end if
 
+      ! Block until the particle update (time integration, wall collisions
+      ! and lag shifts) has completed on the device, so the fluid step only
+      ! starts once the particle state of this step is final.
+      if (NEKO_BCKND_DEVICE .eq. 1) call device_sync()
+
       call neko_scratch_registry%relinquish(ind)
 
-      ! Host wall time; device work may still be in flight
+      ! Host wall time, including the device work of the particle update
       write(log_buf, '(A,E10.3)') 'LPT time integration: time (s, rank 0) ', &
            MPI_Wtime() - t0
       call neko_log%message(log_buf)
