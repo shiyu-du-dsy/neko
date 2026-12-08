@@ -132,55 +132,6 @@ LPT_DEV T lpt_min(T a, T b) { return a < b ? a : b; }
 template<typename T>
 LPT_DEV T lpt_clamp(T v, T lo, T hi) { return lpt_max(lo, lpt_min(hi, v)); }
 
-/*
- * Optional narrow-phase work counters (diagnostic, CUDA). With
- * LPT_WALL_DIAG 1, every particle of the narrow phase records the work of
- * its collision search in an lpt_wall_diag (g.dg, lane 0 only), which the
- * CUDA wrapper copies back and summarises after every launch (blocking).
- * With 0 (default) the counting compiles to nothing.
- */
-#ifndef LPT_WALL_DIAG
-#define LPT_WALL_DIAG 0
-#endif
-
-#define LPT_DG_FACETS 0       /* lpt_facet_intersect calls */
-#define LPT_DG_OBB_MISS 1     /* of them, rejected by the facet box */
-#define LPT_DG_PATCHES 2      /* patches popped in the descent */
-#define LPT_DG_NW_PATCHES 3   /* patches where Newton ran */
-#define LPT_DG_NW_GRAPH 4     /* of them, because of the graph test */
-#define LPT_DG_NW_CALLS 5     /* surface Newton solves, all kinds */
-#define LPT_DG_NW_EXACT 6     /* retries with the exact Jacobian */
-#define LPT_DG_NW_LEAF 7      /* third solves from the leaf centre */
-#define LPT_DG_NW_ITERS 8     /* Newton iterations */
-#define LPT_DG_NW_EVALS 9     /* surface evaluations inside Newton */
-#define LPT_DG_NW_CONV 10     /* solve outcomes */
-#define LPT_DG_NW_SING 11
-#define LPT_DG_NW_NCONV 12
-#define LPT_DG_NW_OUT 13
-#define LPT_DG_ACCEPT 14      /* roots accepted as contacts */
-#define LPT_DG_UNRESOLVED 15  /* finest patches left without a root */
-#define LPT_DG_RIM_CALLS 16   /* edge and corner searches */
-#define LPT_DG_RIM_SOLVES 17  /* edge Newton solves */
-#define LPT_DG_RIM_ITERS 18   /* edge Newton iterations */
-#define LPT_DG_PUSHED 19      /* start position pushed out of the wall */
-#define LPT_DG_BOUNCES 20     /* wall contacts */
-#define LPT_DG_TIME_NS 21     /* particle time (ns), set by the kernel */
-#define LPT_DG_PARTICLE 22    /* particle index, set by the kernel */
-#define LPT_DG_N 23
-
-struct lpt_wall_diag {
-  unsigned int c[LPT_DG_N];
-};
-
-#if LPT_WALL_DIAG
-#define LPT_DG(g, i, v)                                                 \
-  do {                                                                  \
-    if ((g).dg && (g).lane == 0) (g).dg->c[i] += (unsigned int) (v);    \
-  } while (0)
-#else
-#define LPT_DG(g, i, v) do { } while (0)
-#endif
-
 /* Read-only geometry, packed by lpt_wall_geometry_t%to_device */
 template<typename T>
 struct lpt_wall_geom {
@@ -200,10 +151,6 @@ struct lpt_wall_geom {
      lanes); lane is the lane index, 0 otherwise. Only lane 0 writes. */
   int warp = 0;
   int lane = 0;
-#if LPT_WALL_DIAG
-  /* Work counters of the current particle, or null */
-  lpt_wall_diag *dg = nullptr;
-#endif
 };
 
 /* Number of cached subpatches per facet for a cache depth */
@@ -591,7 +538,6 @@ LPT_DEV int lpt_newton(const lpt_wall_geom<T> &g, int f, lpt_v3<T> x0,
     if (exact && a > (T) 0) {
       lpt_v3<T> xd, nd;
       lpt_frame(g, f, s, t, xd, xs, xt, nd, true, ns, nt);
-      LPT_DG(g, LPT_DG_NW_EVALS, 1);
     }
     lpt_v3<T> c1 = dx, c2 = (T) -1 * xs, c3 = (T) -1 * xt;
     if (exact && a > (T) 0) {
@@ -616,7 +562,6 @@ LPT_DEV int lpt_newton(const lpt_wall_geom<T> &g, int f, lpt_v3<T> x0,
       ttry = lpt_clamp(t + lam * d3, lo[1], hi[1]);
       oktry = lpt_frame(g, f, stry, ttry, xtry, xstry, xttry, ntry, false,
                         nstry, nttry);
-      LPT_DG(g, LPT_DG_NW_EVALS, 1);
       if (oktry) {
         ftry = x0 + atry * dx - xtry + a * ntry;
         fntry = nrm3(ftry);
@@ -640,21 +585,6 @@ LPT_DEV int lpt_newton(const lpt_wall_geom<T> &g, int f, lpt_v3<T> x0,
   if (fn <= (T) 16 * tolf) status = LPT_NEWTON_CONVERGED;
   else if (lpt_at_bound(s, t, alpha, lo, hi)) status = LPT_NEWTON_OUTSIDE;
   return status;
-}
-
-/* Count one surface Newton solve (diagnostic) */
-template<typename T>
-LPT_DEV void lpt_dg_newton(const lpt_wall_geom<T> &g, int status, int iters) {
-#if LPT_WALL_DIAG
-  LPT_DG(g, LPT_DG_NW_CALLS, 1);
-  LPT_DG(g, LPT_DG_NW_ITERS, iters > 0 ? iters : 0);
-  switch (status) {
-  case LPT_NEWTON_CONVERGED: LPT_DG(g, LPT_DG_NW_CONV, 1); break;
-  case LPT_NEWTON_SINGULAR: LPT_DG(g, LPT_DG_NW_SING, 1); break;
-  case LPT_NEWTON_OUTSIDE: LPT_DG(g, LPT_DG_NW_OUT, 1); break;
-  default: LPT_DG(g, LPT_DG_NW_NCONV, 1); break;
-  }
-#endif
 }
 
 LPT_DEV void lpt_edge_st(int k, double u, double &s, double &t) {
@@ -738,7 +668,6 @@ LPT_DEV void lpt_rim(const lpt_wall_geom<T> &g, int f, lpt_v3<T> x0,
   const T *rec = fr_of(g, f);
   const T xmax = lpt_max(fabs(x0.x), lpt_max(fabs(x0.y), fabs(x0.z)));
   const T tolf = (T) 64 * eps * (rec[LPT_FR_SCALE] + xmax);
-  LPT_DG(g, LPT_DG_RIM_CALLS, 1);
 
   for (int k = 1; k <= 4; k++) {
     const lpt_v3<T> e0 = fr3(g, f, LPT_FR_CX + 3 * (k - 1));
@@ -794,7 +723,6 @@ LPT_DEV void lpt_rim(const lpt_wall_geom<T> &g, int f, lpt_v3<T> x0,
       al = lpt_clamp(attempt == 1 ? al_entry : al_close, (T) -0.5, (T) 1.5);
       conv = false;
       status = LPT_NEWTON_NOT_CONVERGED;
-      LPT_DG(g, LPT_DG_RIM_SOLVES, 1);
       lpt_v3<T> e, ep, epp;
       lpt_edge_point(g, f, k, u, e, ep, epp);
       rr = x0 + al * dx - e;
@@ -818,7 +746,6 @@ LPT_DEV void lpt_rim(const lpt_wall_geom<T> &g, int f, lpt_v3<T> x0,
           if (g1 > (T) 0) status = LPT_NEWTON_OUTSIDE;
           break;
         }
-        LPT_DG(g, LPT_DG_RIM_ITERS, 1);
         const T dal = -(j22 * g1 - j12 * g2) / det;
         const T du = -(j11 * g2 - j21 * g1) / det;
         T lam = 1, altry = al, utry = u, g1t = g1, g2t = g2, gnt = gn;
@@ -954,11 +881,7 @@ LPT_DEV void lpt_facet_intersect(const lpt_wall_geom<T> &g, int f,
   const lpt_v3<T> cl = fr3(g, f, LPT_FR_CENTER);
   const lpt_v3<T> ax0 = fr3(g, f, LPT_FR_AXIS);
 
-  LPT_DG(g, LPT_DG_FACETS, 1);
-  if (lpt_obb_miss(rec, x0 - cl, dx, a, (T) 0)) {
-    LPT_DG(g, LPT_DG_OBB_MISS, 1);
-    return;
-  }
+  if (lpt_obb_miss(rec, x0 - cl, dx, a, (T) 0)) return;
   T hmax;
   T a_in, a_out;
 
@@ -974,7 +897,6 @@ LPT_DEV void lpt_facet_intersect(const lpt_wall_geom<T> &g, int f,
     const int dep = depth[top];
     const int cd = code[top];
     top--;
-    LPT_DG(g, LPT_DG_PATCHES, 1);
 
     lpt_v3<T> c, axis;
     T r, theta, slab[2];
@@ -1006,8 +928,6 @@ LPT_DEV void lpt_facet_intersect(const lpt_wall_geom<T> &g, int f,
     const T sm = (T) 0.5 * (box[0] + box[1]);
     const T tm = (T) 0.5 * (box[2] + box[3]);
     if (graph || dep == LPT_PATCH_MAX_DEPTH) {
-      LPT_DG(g, LPT_DG_NW_PATCHES, 1);
-      if (graph) LPT_DG(g, LPT_DG_NW_GRAPH, 1);
       T s0 = sm, t0 = tm;
       if (have_hint && sh >= box[0] && sh <= box[1] && th >= box[2] &&
           th <= box[3]) {
@@ -1029,43 +949,33 @@ LPT_DEV void lpt_facet_intersect(const lpt_wall_geom<T> &g, int f,
       int iters;
       int status = lpt_newton(g, f, x0, dx, a, box, s0, t0, al0, false, s,
                               t, al, nrm, iters);
-      lpt_dg_newton(g, status, iters);
       if ((status == LPT_NEWTON_SINGULAR ||
            status == LPT_NEWTON_NOT_CONVERGED) && a > (T) 0 &&
           rec[LPT_FR_PLANAR] == (T) 0) {
         status = lpt_newton(g, f, x0, dx, a, box, s0, t0, al0, true, s, t,
                             al, nrm, iters);
-        lpt_dg_newton(g, status, iters);
-        LPT_DG(g, LPT_DG_NW_EXACT, 1);
       }
       bool valid = false;
       if (status == LPT_NEWTON_CONVERGED)
         valid = lpt_accept(s, t, al, nrm, dx, tol_st, tol_al, alpha, found,
                            nc);
-      if (valid) LPT_DG(g, LPT_DG_ACCEPT, 1);
       /* Retry from the far end (several roots possible), but not after a
          solve that left the search region (lpt_wall_facet_intersect) */
       if (!valid && !graph && dep == LPT_PATCH_MAX_DEPTH &&
           status != LPT_NEWTON_OUTSIDE) {
         status = lpt_newton(g, f, x0, dx, a, box, sm, tm, a_out, a > (T) 0,
                             s, t, al, nrm, iters);
-        lpt_dg_newton(g, status, iters);
-        LPT_DG(g, LPT_DG_NW_LEAF, 1);
         if (status == LPT_NEWTON_CONVERGED)
           valid = lpt_accept(s, t, al, nrm, dx, tol_st, tol_al, alpha,
                              found, nc);
-        if (valid) LPT_DG(g, LPT_DG_ACCEPT, 1);
-        else LPT_DG(g, LPT_DG_UNRESOLVED, 1);
       } else if (!valid) {
         if (status == LPT_NEWTON_CONVERGED ||
             (status == LPT_NEWTON_OUTSIDE && graph)) {
           /* the unique crossing is outside this patch or this step */
         } else if (dep < LPT_PATCH_MAX_DEPTH) {
           subdivide = true;
-        } else {
-          /* unresolved at the finest patch level */
-          LPT_DG(g, LPT_DG_UNRESOLVED, 1);
         }
+        /* otherwise unresolved at the finest patch level */
       }
     } else {
       subdivide = true;
@@ -1258,7 +1168,7 @@ LPT_DEV int lpt_collide(const lpt_wall_geom<T> &g, int el, lpt_v3<T> p0,
 
   lpt_v3<T> q0 = p0, q1 = p1;
   /* Repair a start position that overlaps the wall */
-  if (lpt_push_out(g, el, q0, a)) LPT_DG(g, LPT_DG_PUSHED, 1);
+  lpt_push_out(g, el, q0, a);
   for (int bounce = 1; bounce <= LPT_WALL_MAX_BOUNCES + 1; bounce++) {
     const lpt_v3<T> dx = q1 - q0;
     if (!(nrm3(dx) > (T) 0)) break;
@@ -1350,7 +1260,6 @@ LPT_DEV int lpt_wall_collide_particle(
   if (g.warp) __syncwarp();
 #endif
   if (g.lane != 0) return n_hits;
-  LPT_DG(g, LPT_DG_BOUNCES, n_hits);
   x[p] = p1.x;
   y[p] = p1.y;
   z[p] = p1.z;
